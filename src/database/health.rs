@@ -218,9 +218,13 @@ fn inspect_connection_into(connection: &Connection, report: &mut HealthReport) {
         if let Ok(mut statement) =
             connection.prepare("SELECT mode, COUNT(*) FROM qsos GROUP BY mode ORDER BY mode")
         {
-            if let Ok(rows) = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) {
+            if let Ok(rows) = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }) {
                 for row in rows.flatten() {
-                    report.counts_by_mode.insert(row.0, row.1);
+                    report
+                        .counts_by_mode
+                        .insert(row.0, u64::try_from(row.1).unwrap_or(0));
                 }
             }
         }
@@ -454,7 +458,9 @@ fn collect_i64(connection: &Connection, sql: &str) -> rusqlite::Result<Vec<i64>>
 }
 
 fn scalar_u64(connection: &Connection, sql: &str) -> rusqlite::Result<u64> {
-    connection.query_row(sql, [], |row| row.get(0))
+    // rusqlite 0.44 removed u64/usize FromSql; COUNT(*) is never negative.
+    let value: i64 = connection.query_row(sql, [], |row| row.get(0))?;
+    Ok(u64::try_from(value).unwrap_or(0))
 }
 
 #[cfg(test)]
