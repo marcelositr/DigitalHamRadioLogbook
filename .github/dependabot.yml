@@ -5,11 +5,16 @@ updates:
     directory: /
     target-branch: main
     schedule:
-      interval: weekly
+      interval: monthly
       day: monday
       time: "06:00"
       timezone: America/Sao_Paulo
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
     commit-message:
       prefix: deps
 
@@ -17,10 +22,15 @@ updates:
     directory: /
     target-branch: main
     schedule:
-      interval: weekly
+      interval: monthly
       day: monday
       time: "06:15"
       timezone: America/Sao_Paulo
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
+    groups:
+      actions-minor-patch:
+        update-types:
+          - minor
+          - patch
     commit-message:
       prefix: ci
