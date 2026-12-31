@@ -10,13 +10,13 @@ categories = ["gui", "database"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-rfd = "0.15"
+rfd = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-slint = "1.9"
+slint = "1.19"
 toml = "0.8"
 urlencoding = "2.1"
 webbrowser = "1.0"
 
 [build-dependencies]
-slint-build = "1.9"
+slint-build = "1.19"
