@@ -6,9 +6,12 @@ mod stress;
 
 use adif::reconcile_adif_extra_fields;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension, Result, Transaction};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Result, Transaction, TransactionBehavior,
+};
 
 use crate::adif::ImportedQso;
 use crate::domain::{
@@ -115,10 +118,21 @@ impl From<&NewQso> for QsoIdentity {
 
 pub const DEFAULT_PAGE_SIZE: usize = 100;
 
+/// One row of a QSO listing.
+///
+/// `quarantine` is `Some(reason)` when the stored record is invalid (for
+/// example a specialized mode without its metadata row, incompatible or
+/// multiple metadata rows, a missing/extra DMR route, an unknown stored
+/// enum value, or a column whose stored type/range cannot be mapped).
+/// A quarantined item is degraded instead of failing the whole read: its
+/// `metadata` is [`ModeMetadata::Generic`], unmappable `qso` fields fall
+/// back to defaults, and ADIF export skips it. The row itself is left
+/// untouched in the database so it can be inspected, edited or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QsoListItem {
     pub qso: Qso,
     pub metadata: ModeMetadata,
+    pub quarantine: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,24 +145,85 @@ pub struct QsoPage {
 
 pub struct QsoRepository {
     connection: Connection,
+    path: Option<PathBuf>,
+    read_only: bool,
 }
 
 impl QsoRepository {
     pub fn open(path: &Path) -> Result<Self> {
+        let existing = std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0);
+        let read_only_file =
+            std::fs::metadata(path).is_ok_and(|meta| meta.permissions().readonly());
+        if existing && read_only_file {
+            // Read-only media with a current schema opens for consult and
+            // export; migrations on read-only media fail with a clear
+            // message instead of a raw SQLite error.
+            let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            configure_connection(&connection)?;
+            connection.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
+            verify_connection_integrity(&connection)?;
+            migrations::validate_current_schema(&connection).map_err(|error| {
+                rusqlite::Error::InvalidParameterName(format!(
+                    "database is read-only and not at the current schema; \
+                     copy it to writable storage to migrate: {error}"
+                ))
+            })?;
+            return Ok(Self {
+                connection,
+                path: Some(path.to_path_buf()),
+                read_only: true,
+            });
+        }
         let mut connection = Connection::open(path)?;
-        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        configure_connection(&connection)?;
+        if existing {
+            // Integrity before writing anything, then a pre-migration
+            // snapshot when the schema is behind: a buggy migration or a
+            // corrupt file must never be the only copy.
+            verify_connection_integrity(&connection)?;
+            let version = migrations::schema_version(&connection)?;
+            if version.is_some_and(|version| version < migrations::CURRENT_SCHEMA_VERSION) {
+                QsoRepository::snapshot_before_migration(&connection, path).map_err(|error| {
+                    rusqlite::Error::InvalidParameterName(format!(
+                        "could not snapshot database before migration: {error}"
+                    ))
+                })?;
+            }
+        }
         migrations::run(&mut connection)?;
         verify_connection_integrity(&connection)?;
-        set_private_file_permissions(path)?;
-        Ok(Self { connection })
+        // Switch the journal mode only after migrations and the integrity
+        // check pass: PRAGMA journal_mode rewrites header bytes, and a
+        // corrupt file must be rejected byte-for-byte untouched. Chmod is
+        // best effort: FAT/network filesystems reject it and that must not
+        // abort opening an otherwise healthy logbook.
+        let _ = set_private_file_permissions(path);
+        connection.execute_batch("PRAGMA journal_mode = WAL;")?;
+        let _ = set_private_file_permissions(path);
+        Ok(Self {
+            connection,
+            path: Some(path.to_path_buf()),
+            read_only: false,
+        })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     #[cfg(test)]
     fn in_memory() -> Result<Self> {
         let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        configure_connection(&connection)?;
+        // WAL is not available for in-memory databases; state the journal
+        // mode explicitly instead of inheriting whatever the default is.
+        connection.execute_batch("PRAGMA journal_mode = MEMORY;")?;
         migrations::run(&mut connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            path: None,
+            read_only: false,
+        })
     }
 
     pub fn verify_integrity(&self) -> Result<()> {
@@ -206,13 +281,20 @@ impl QsoRepository {
         }
     }
 
+    /// Insert a QSO that has no specialized metadata.
+    ///
+    /// Specialized modes (DMR, FT8, DSTAR, C4FM) are rejected here, at the
+    /// origin, instead of being stored without their metadata row and
+    /// surfacing later as quarantined records; use `insert_dmr`,
+    /// `insert_ft8`, `insert_dstar` or `insert_ysf` for those modes.
     pub fn insert(&self, qso: &NewQso, now_utc: i64) -> Result<i64> {
+        reject_specialized_mode(qso)?;
         insert_qso(&self.connection, qso, now_utc)
     }
 
     pub fn insert_dmr(&self, qso: &NewQso, metadata: &DmrMetadata, now_utc: i64) -> Result<i64> {
         require_mode(qso, "DMR")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let qso_id = insert_qso(&transaction, qso, now_utc)?;
         insert_dmr_metadata(&transaction, qso_id, metadata)?;
         transaction.commit()?;
@@ -221,7 +303,7 @@ impl QsoRepository {
 
     pub fn insert_ft8(&self, qso: &NewQso, metadata: &Ft8Metadata, now_utc: i64) -> Result<i64> {
         require_mode(qso, "FT8")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let qso_id = insert_qso(&transaction, qso, now_utc)?;
         insert_ft8_metadata(&transaction, qso_id, metadata)?;
         transaction.commit()?;
@@ -235,7 +317,7 @@ impl QsoRepository {
         now_utc: i64,
     ) -> Result<i64> {
         require_mode(qso, "DSTAR")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let qso_id = insert_qso(&transaction, qso, now_utc)?;
         insert_dstar_metadata(&transaction, qso_id, metadata)?;
         transaction.commit()?;
@@ -244,7 +326,7 @@ impl QsoRepository {
 
     pub fn insert_ysf(&self, qso: &NewQso, metadata: &YsfMetadata, now_utc: i64) -> Result<i64> {
         require_mode(qso, "C4FM")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let qso_id = insert_qso(&transaction, qso, now_utc)?;
         insert_ysf_metadata(&transaction, qso_id, metadata)?;
         transaction.commit()?;
@@ -259,7 +341,7 @@ impl QsoRepository {
         now_utc: i64,
     ) -> Result<bool> {
         require_mode(qso, "C4FM")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
         if !changed {
             transaction.rollback()?;
@@ -292,7 +374,7 @@ impl QsoRepository {
         now_utc: i64,
     ) -> Result<bool> {
         require_mode(qso, "DSTAR")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
         if !changed {
             transaction.rollback()?;
@@ -324,7 +406,7 @@ impl QsoRepository {
         now_utc: i64,
     ) -> Result<bool> {
         require_mode(qso, "FT8")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
         if !changed {
             transaction.rollback()?;
@@ -357,7 +439,7 @@ impl QsoRepository {
         now_utc: i64,
     ) -> Result<bool> {
         require_mode(qso, "DMR")?;
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
         if !changed {
             transaction.rollback()?;
@@ -386,8 +468,16 @@ impl QsoRepository {
             .optional()
     }
 
+    /// Update a QSO to a mode that has no specialized metadata, dropping
+    /// any specialized metadata row it previously had.
+    ///
+    /// Updating *to* a specialized mode (DMR, FT8, DSTAR, C4FM) is
+    /// rejected here, at the origin; use `update_dmr`, `update_ft8`,
+    /// `update_dstar` or `update_ysf` so the metadata row is written in
+    /// the same transaction.
     pub fn update(&self, id: i64, qso: &NewQso, now_utc: i64) -> Result<bool> {
-        let transaction = self.connection.unchecked_transaction()?;
+        reject_specialized_mode(qso)?;
+        let transaction = write_transaction(&self.connection)?;
         let changed = update_qso(&transaction, id, qso, now_utc)?;
         if !changed {
             transaction.rollback()?;
@@ -404,6 +494,44 @@ impl QsoRepository {
             .connection
             .execute("DELETE FROM qsos WHERE id = ?1", params![id])?;
         Ok(changed > 0)
+    }
+}
+
+/// Per-connection settings applied to every repository connection:
+/// foreign keys on, a 5s busy timeout so a second process/instance waits
+/// instead of failing with SQLITE_BUSY, and synchronous=FULL so a commit
+/// is durable before it is acknowledged. The journal mode is set by the
+/// caller because file and in-memory databases differ (WAL vs MEMORY).
+fn configure_connection(connection: &Connection) -> Result<()> {
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
+}
+
+/// Start a write transaction with BEGIN IMMEDIATE: the reserved lock is
+/// taken up front, so check-then-write sequences inside the transaction
+/// cannot race another writer between the check and the write, and lock
+/// contention surfaces at BEGIN (covered by the busy timeout) instead of
+/// midway through the writes. rusqlite 0.44 has no
+/// `unchecked_transaction_with_behavior`; `Transaction::new_unchecked`
+/// with `TransactionBehavior::Immediate` is the equivalent for a
+/// connection borrowed immutably.
+pub(super) fn write_transaction(connection: &Connection) -> Result<Transaction<'_>> {
+    Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+}
+
+/// Modes that must always be stored together with a specialized metadata
+/// row; the generic insert/update paths refuse them.
+pub(super) const SPECIALIZED_MODES: [&str; 4] = ["DMR", "FT8", "DSTAR", "C4FM"];
+
+fn reject_specialized_mode(qso: &NewQso) -> Result<()> {
+    let mode = qso.mode.trim().to_uppercase();
+    if SPECIALIZED_MODES.contains(&mode.as_str()) {
+        Err(rusqlite::Error::InvalidParameterName(format!(
+            "generic QSO write rejects specialized mode {mode}; \
+             use the specialized repository method so its metadata is stored"
+        )))
+    } else {
+        Ok(())
     }
 }
 
@@ -741,6 +869,70 @@ mod tests {
         assert_eq!((dmr, ft8, dstar, ysf), expected);
     }
 
+    #[test]
+    fn generic_insert_rejects_specialized_modes_without_writing() {
+        let repository = QsoRepository::in_memory().unwrap();
+        for mode in ["DMR", "FT8", "DSTAR", "C4FM"] {
+            let qso = NewQso::new("PY2BAD", 1_700_000_000, 145_500_000, mode).unwrap();
+            let error = repository.insert(&qso, 1).unwrap_err().to_string();
+            assert!(error.contains("specialized mode"), "{mode}: {error}");
+        }
+        // A hand-built NewQso bypassing normalization is rejected too.
+        let mut lowercase = NewQso::new("PY2BAD", 1_700_000_000, 145_500_000, "FM").unwrap();
+        lowercase.mode = " dmr ".into();
+        assert!(repository.insert(&lowercase, 1).is_err());
+        assert!(repository.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn generic_update_to_specialized_mode_is_rejected_without_changes() {
+        let repository = QsoRepository::in_memory().unwrap();
+        let fm = NewQso::new("PY2FM", 1_700_000_000, 145_500_000, "FM").unwrap();
+        let id = repository.insert(&fm, 1).unwrap();
+        let ft8 = NewQso::new("PY2FM", 1_700_000_000, 14_074_000, "FT8").unwrap();
+        let error = repository.update(id, &ft8, 2).unwrap_err().to_string();
+        assert!(error.contains("specialized mode"), "{error}");
+        let stored = repository.list().unwrap().remove(0);
+        assert_eq!(stored.mode, "FM");
+        assert_eq!(stored.updated_at_utc, 1);
+
+        // Converting a specialized QSO to another specialized mode through
+        // the generic path is rejected and keeps its metadata row.
+        let metadata = Ft8Metadata::from_input(Ft8MetadataInput::default()).unwrap();
+        let ft8_id = repository.insert_ft8(&ft8, &metadata, 3).unwrap();
+        let dmr = NewQso::new("PY2FM", 1_700_000_000, 438_500_000, "DMR").unwrap();
+        assert!(repository.update(ft8_id, &dmr, 4).is_err());
+        assert_metadata_invariant(&repository, ft8_id, "FT8");
+    }
+
+    #[test]
+    fn connections_use_busy_timeout_full_synchronous_and_explicit_journal_mode() {
+        fn pragma<T: rusqlite::types::FromSql>(repository: &QsoRepository, name: &str) -> T {
+            repository
+                .connection
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .unwrap()
+        }
+
+        let memory = QsoRepository::in_memory().unwrap();
+        assert_eq!(pragma::<i64>(&memory, "busy_timeout"), 5_000);
+        assert_eq!(pragma::<i64>(&memory, "synchronous"), 2); // FULL
+        assert_eq!(pragma::<i64>(&memory, "foreign_keys"), 1);
+        assert_eq!(pragma::<String>(&memory, "journal_mode"), "memory");
+
+        let path = temporary_database_path("pragmas");
+        let file = QsoRepository::open(&path).unwrap();
+        assert_eq!(pragma::<i64>(&file, "busy_timeout"), 5_000);
+        assert_eq!(pragma::<i64>(&file, "synchronous"), 2); // FULL
+        assert_eq!(pragma::<i64>(&file, "foreign_keys"), 1);
+        assert_eq!(pragma::<String>(&file, "journal_mode"), "wal");
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
     fn identity_qso() -> NewQso {
         NewQso::new("PY2ABC", 1_700_000_000, 145_500_000, "FM").unwrap()
     }
@@ -960,7 +1152,15 @@ mod tests {
     fn creates_consistent_backup_without_overwriting() {
         let repository = QsoRepository::in_memory().unwrap();
         let qso = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "DMR").unwrap();
-        repository.insert(&qso, 1_700_000_001).unwrap();
+        let metadata = DmrMetadata::from_input(DmrMetadataInput {
+            call_type: "group".into(),
+            access_type: "simplex".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        repository
+            .insert_dmr(&qso, &metadata, 1_700_000_001)
+            .unwrap();
         let suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1176,7 +1376,13 @@ mod tests {
     fn previews_adif_without_writing_and_imports_only_after_confirmation() {
         let repository = QsoRepository::in_memory().unwrap();
         let existing = NewQso::new("PY2ABC", 1_700_000_000, 14_074_000, "FT8").unwrap();
-        repository.insert(&existing, 1_700_000_001).unwrap();
+        repository
+            .insert_ft8(
+                &existing,
+                &Ft8Metadata::from_input(Ft8MetadataInput::default()).unwrap(),
+                1_700_000_001,
+            )
+            .unwrap();
         let document = parse(
             "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<MODE:3>FT8<EOR>\
              <CALL:6>PU2XYZ<QSO_DATE:8>20231114<TIME_ON:6>221321<FREQ:7>438.500<MODE:3>DMR<EOR>\
@@ -1222,7 +1428,13 @@ mod tests {
         assert_eq!(plan.preview().new_qsos, 1);
 
         let same_qso = NewQso::new("PY2ABC", 1_700_000_000, 14_074_000, "FT8").unwrap();
-        repository.insert(&same_qso, 1_700_000_050).unwrap();
+        repository
+            .insert_ft8(
+                &same_qso,
+                &Ft8Metadata::from_input(Ft8MetadataInput::default()).unwrap(),
+                1_700_000_050,
+            )
+            .unwrap();
         let report = repository.import_adif_plan(plan, 1_700_000_100).unwrap();
 
         assert_eq!(
@@ -1300,7 +1512,13 @@ mod tests {
     fn skips_adif_duplicate_of_a_manually_created_qso() {
         let repository = QsoRepository::in_memory().unwrap();
         let qso = NewQso::new("py2abc", 1_700_000_000, 14_074_000, "ft8").unwrap();
-        repository.insert(&qso, 1_700_000_001).unwrap();
+        repository
+            .insert_ft8(
+                &qso,
+                &Ft8Metadata::from_input(Ft8MetadataInput::default()).unwrap(),
+                1_700_000_001,
+            )
+            .unwrap();
         let document = parse(
             "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<MODE:3>FT8<EOR>",
         )
@@ -1320,7 +1538,13 @@ mod tests {
     fn imports_qsos_that_differ_in_any_identity_field() {
         let repository = QsoRepository::in_memory().unwrap();
         let existing = NewQso::new("PY2ABC", 1_700_000_000, 14_074_000, "FT8").unwrap();
-        repository.insert(&existing, 1_700_000_001).unwrap();
+        repository
+            .insert_ft8(
+                &existing,
+                &Ft8Metadata::from_input(Ft8MetadataInput::default()).unwrap(),
+                1_700_000_001,
+            )
+            .unwrap();
         let document = parse(
             "<CALL:6>PY2ABD<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<MODE:3>FT8<EOR>\
              <CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221321<FREQ:6>14.074<MODE:3>FT8<EOR>\
@@ -1507,6 +1731,85 @@ mod tests {
     }
 
     #[test]
+    fn read_only_current_database_opens_for_consult_and_refuses_writes() {
+        let path = temporary_database_path("read-only");
+        {
+            let repository = QsoRepository::open(&path).unwrap();
+            repository
+                .insert(
+                    &NewQso::new("PU2RO", 1_700_000_000, 145_500_000, "FM").unwrap(),
+                    1_700_000_000,
+                )
+                .unwrap();
+        }
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let repository = QsoRepository::open(&path).unwrap();
+        assert!(repository.is_read_only());
+        assert_eq!(repository.list().unwrap().len(), 1);
+        assert!(repository
+            .insert(
+                &NewQso::new("PU2RW", 1_700_000_001, 145_500_000, "FM").unwrap(),
+                1_700_000_001,
+            )
+            .is_err());
+        drop(repository);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn opening_an_old_schema_snapshots_before_migrating() {
+        let path = temporary_database_path("pre-migration");
+        {
+            let repository = QsoRepository::open(&path).unwrap();
+            repository
+                .connection
+                .execute("DELETE FROM schema_migrations WHERE version > 1", [])
+                .unwrap();
+        }
+        let repository = QsoRepository::open(&path).unwrap();
+        repository.verify_integrity().unwrap();
+        drop(repository);
+
+        let snapshots = path.parent().unwrap().join("snapshots");
+        let count = std::fs::read_dir(&snapshots)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert!(
+            count >= 1,
+            "pre-migration snapshot missing in {snapshots:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn adif_import_snapshots_before_the_batch() {
+        let path = temporary_database_path("pre-import");
+        let repository = QsoRepository::open(&path).unwrap();
+        let document = parse(
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<MODE:3>FT8<EOR>",
+        )
+        .unwrap();
+        repository.import_adif(&document, 1_700_000_100).unwrap();
+        drop(repository);
+
+        let snapshots = path.parent().unwrap().join("snapshots");
+        let count = std::fs::read_dir(&snapshots)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert!(count >= 1, "pre-import snapshot missing in {snapshots:?}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn rejects_a_truncated_sqlite_database_without_changing_its_bytes() {
         let path = temporary_database_path("truncated");
         {
@@ -1516,7 +1819,7 @@ mod tests {
                     format!("PU2{index:04}"),
                     1_700_000_000 + index,
                     438_500_000,
-                    "DMR",
+                    "FM",
                 )
                 .unwrap();
                 repository.insert(&qso, 1_700_000_000 + index).unwrap();
@@ -1596,7 +1899,7 @@ mod tests {
     #[test]
     fn inserts_and_lists_a_qso() {
         let repository = QsoRepository::in_memory().unwrap();
-        let qso = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "DMR").unwrap();
+        let qso = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "FM").unwrap();
 
         let id = repository.insert(&qso, 1_700_000_001).unwrap();
         let saved = repository.list().unwrap();
@@ -1610,7 +1913,7 @@ mod tests {
     #[test]
     fn updates_and_deletes_a_qso() {
         let repository = QsoRepository::in_memory().unwrap();
-        let original = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "DMR").unwrap();
+        let original = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "FM").unwrap();
         let id = repository.insert(&original, 1_700_000_001).unwrap();
         let updated = NewQso::new("PY2ABC", 1_700_000_000, 145_500_000, "M17")
             .unwrap()
@@ -2383,8 +2686,22 @@ mod tests {
         let repository = QsoRepository::in_memory().unwrap();
         let dmr = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "DMR").unwrap();
         let ft8 = NewQso::new("PY2ABC", 1_700_000_010, 14_074_000, "FT8").unwrap();
-        repository.insert(&dmr, 1_700_000_001).unwrap();
-        repository.insert(&ft8, 1_700_000_011).unwrap();
+        let dmr_metadata = DmrMetadata::from_input(DmrMetadataInput {
+            call_type: "group".into(),
+            access_type: "simplex".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        repository
+            .insert_dmr(&dmr, &dmr_metadata, 1_700_000_001)
+            .unwrap();
+        repository
+            .insert_ft8(
+                &ft8,
+                &Ft8Metadata::from_input(Ft8MetadataInput::default()).unwrap(),
+                1_700_000_011,
+            )
+            .unwrap();
 
         let callsign_results = repository.search("pu2").unwrap();
         assert_eq!(callsign_results.len(), 1);

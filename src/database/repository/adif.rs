@@ -11,15 +11,25 @@ use crate::domain::{ModeMetadata, NewQso, Qso};
 use super::queries::{selection_sql, SELECTION_METADATA_JOINS};
 use super::{
     insert_dmr_metadata, insert_dstar_metadata, insert_ft8_metadata, insert_qso,
-    insert_ysf_metadata, AdifImportPlan, AdifImportPreview, AdifImportReport, QsoIdentity,
-    QsoRepository, QsoSelection,
+    insert_ysf_metadata, write_transaction, AdifImportPlan, AdifImportPreview, AdifImportReport,
+    QsoIdentity, QsoRepository, QsoSelection,
 };
 
 impl QsoRepository {
+    /// Export every QSO as an ADIF document.
+    ///
+    /// Quarantined records (see `QsoListItem::quarantine`) are skipped,
+    /// as is any record that cannot be converted to ADIF; one invalid
+    /// stored record never aborts the export of the remaining ones. This
+    /// API returns only the document, so skipped records are not counted
+    /// in a report: they remain visible, with their reason, in the
+    /// logbook listing.
     pub fn export_adif(&self) -> std::result::Result<AdifDocument, Box<dyn Error>> {
         self.export_adif_selection(&QsoSelection::All)
     }
 
+    /// Export the selected QSOs; quarantined or unconvertible records are
+    /// skipped instead of aborting the export (see [`Self::export_adif`]).
     pub fn export_adif_selection(
         &self,
         selection: &QsoSelection,
@@ -28,13 +38,18 @@ impl QsoRepository {
         let mut extra_fields = selected_adif_extra_fields(&self.connection, selection)?;
         let mut records = Vec::with_capacity(items.len());
         for item in items {
+            if item.quarantine.is_some() {
+                continue;
+            }
             let qso_id = item.qso.id;
             let imported = ImportedQso {
                 qso: new_qso_from_stored(&item.qso),
                 mode_metadata: item.metadata,
                 extra_fields: extra_fields.remove(&qso_id).unwrap_or_default(),
             };
-            records.push(domain_to_record(&imported)?);
+            if let Ok(record) = domain_to_record(&imported) {
+                records.push(record);
+            }
         }
 
         Ok(AdifDocument {
@@ -136,7 +151,16 @@ impl QsoRepository {
         plan: AdifImportPlan,
         now_utc: i64,
     ) -> std::result::Result<AdifImportReport, Box<dyn Error>> {
-        let transaction = self.connection.unchecked_transaction()?;
+        // Undo point for the whole batch: a rotating snapshot before the
+        // import transaction (finding 30). No snapshot, no import.
+        if let Some(path) = &self.path {
+            self.snapshot_rotating(path, 5, 0)?;
+        }
+        // BEGIN IMMEDIATE: identities are re-read and re-checked inside
+        // the write transaction, so a duplicate created after the preview
+        // (by this or another process) is still skipped, with no window
+        // between the re-check and the inserts.
+        let transaction = write_transaction(&self.connection)?;
         let mut identities = existing_qso_identities(&transaction)?;
         let mut imported = 0;
         let mut duplicates_skipped = plan.preview.duplicates;
@@ -577,20 +601,29 @@ mod tests {
     }
 
     #[test]
-    fn export_rejects_multiple_specialized_metadata_rows() {
+    fn export_skips_quarantined_records_without_aborting() {
         let repository = QsoRepository::in_memory().unwrap();
         let document = parse(
-            "<CALL:6>PY2FT8<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<MODE:3>FT8<EOR>",
+            "<CALL:6>PY2FT8<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<MODE:3>FT8<EOR>\
+             <CALL:5>PY2FM<QSO_DATE:8>20231114<TIME_ON:6>221321<FREQ:7>145.500<MODE:2>FM<EOR>",
         )
         .unwrap();
         repository.import_adif(&document, 1_700_000_100).unwrap();
-        let qso_id = repository.list().unwrap()[0].id;
+        let qso_id = repository
+            .list()
+            .unwrap()
+            .iter()
+            .find(|qso| qso.mode == "FT8")
+            .unwrap()
+            .id;
         repository
             .connection
             .execute("INSERT INTO dstar_metadata(qso_id) VALUES (?1)", [qso_id])
             .unwrap();
 
-        assert!(repository.export_adif().is_err());
+        let exported = repository.export_adif().unwrap();
+        assert_eq!(exported.records.len(), 1);
+        assert_eq!(exported.records[0].get("CALL"), Some("PY2FM"));
     }
 
     #[test]

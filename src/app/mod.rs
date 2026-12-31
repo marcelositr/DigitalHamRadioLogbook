@@ -32,6 +32,7 @@ pub(crate) mod datetime_frequency;
 pub(crate) mod editor_navigation;
 pub(crate) mod file_dialogs;
 pub(crate) mod filters;
+pub(crate) mod instance;
 pub(crate) mod paths;
 pub(crate) mod qso_editor;
 pub(crate) mod qso_list;

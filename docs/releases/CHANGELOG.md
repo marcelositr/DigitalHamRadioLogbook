@@ -4,6 +4,15 @@ Este projeto segue [Semantic Versioning](https://semver.org/). As release notes 
 
 > **Nota histórica:** entradas anteriores a `0.11.0-rc.1` registram checkpoints de desenvolvimento e a evolução técnica do projeto. Tags e GitHub Releases antigas usadas durante o desenvolvimento foram removidas na limpeza de governança de 2026-08-29. A primeira publicação preservada como distribuição pública corrente é `v0.11.0-RC1`, marcada como **Pre-release**.
 
+## [Unreleased]
+
+### Fixed
+
+- auditoria profunda, Fase 2 (recuperação e integridade): QSO inconsistente entra em quarentena sinalizada na listagem em vez de derrubar a abertura, a lista e a exportação; escrita genérica rejeita modo especializado na origem;
+- verificação de backup e health com fingerprint de schema: trigger, view, tabela ou coluna divergente reprova com o motivo nomeado, sem aceitar backup forjado como saudável;
+- snapshot rotativo automático (startup, pré-migração e pré-importação ADIF, retenção de 5) e restore assistido em Tools com verificação, snapshot do atual, validação de sidecars e restart;
+- backup publicável em FAT/exFAT sem sobrescrever, caminho sem interpretação URI e temporário imprevisível; `busy_timeout`, WAL e `synchronous=FULL` explícitos, instância única, diretório `0700`, banco desaparecido avisa em vez de abrir vazio e abertura read-only em mídia somente-leitura com schema atual.
+
 ## [0.11.0-rc.2] - 2026-08-29
 
 **Pre-release:** segundo candidato público da linha v0.11, promovendo somente correções e hardening posteriores à RC1.

@@ -159,6 +159,7 @@ export component MainWindow inherits Window {
     callback backup-database();
     callback check-data-health();
     callback verify-backup();
+    callback restore-backup();
     callback delete-qso(string);
     callback clear-editor();
     callback request-page(int);
@@ -462,6 +463,7 @@ export component MainWindow inherits Window {
                     backup-database => { root.backup-database(); }
                     check-data-health => { root.check-data-health(); }
                     verify-backup => { root.verify-backup(); }
+                    restore-backup => { root.restore-backup(); }
                     cancel-adif-import => { root.cancel-adif-import(); }
                     choose-adif-export => { root.choose-adif-export(); }
                     choose-adif-import => { root.choose-adif-import(); }

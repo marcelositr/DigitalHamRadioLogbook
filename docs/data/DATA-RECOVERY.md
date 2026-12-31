@@ -23,8 +23,21 @@ At startup the application:
 1. opens SQLite without replacing an existing file;
 2. rejects schema versions newer than the application supports;
 3. runs migrations transactionally;
-4. verifies required schema objects;
-5. runs SQLite `quick_check` and `foreign_key_check`.
+4. verifies the exact schema fingerprint (tables, columns, types, foreign
+   keys, checks and indexes; unexpected triggers, views or tables are
+   rejected with the reason named);
+5. runs SQLite `integrity_check` (bounded) and `foreign_key_check`.
+
+A rotating snapshot is kept in a `snapshots/` directory next to the database
+(retention of 5): one is taken on startup at most every 6 hours, always before
+a schema migration and always before an ADIF import batch, so a bad migration
+or import can be undone by restoring the snapshot. A single inconsistent QSO
+record no longer blocks opening: it is listed in quarantine with the reason,
+can be corrected or deleted, and is skipped by ADIF export. Only one instance
+runs at a time; a second launch is refused. If the database file disappears
+after installation, startup fails with a clear message instead of silently
+opening an empty logbook. A current-schema database on read-only media opens
+read-only for consultation and export.
 
 A backup is reported as successful only after a temporary snapshot passes SQLite integrity, foreign-key, supported-version, required-table and required-index checks in read-only mode, receives private permissions and is synchronized to storage. It is then published without overwriting an existing destination. A failed validation removes the temporary snapshot and leaves the final destination absent.
 
@@ -41,7 +54,14 @@ If a check reports corruption, stop editing, preserve the database and its `-wal
 
 ## Restore a database backup safely
 
-Restore remains assisted/documented rather than an in-application button. Replacing an active SQLite database while callbacks and an open connection exist would make WAL/sidecar handling and rollback unsafe.
+Use **Tools → Restore backup…**: the chosen file is verified read-only
+(schema fingerprint included; forged or corrupt backups are refused), a
+snapshot of the current database is kept, sidecars next to the chosen backup
+are validated (a non-empty `-wal`/`-journal` refuses the restore — checkpoint
+it at the origin first), the swap is atomic with rollback if the restored
+file fails verification, and the application closes so it reopens on the
+restored database. The manual procedure below remains available when the
+application cannot open at all.
 
 1. Close Digital Ham Radio Logbook completely.
 2. Locate the active database using the XDG paths above.

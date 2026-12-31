@@ -32,6 +32,7 @@ export component ToolsPage inherits ScrollView {
     callback invalidate-adif-preview();
     callback preview-adif();
     callback verify-backup();
+    callback restore-backup();
 
     vertical-stretch: 1;
 
@@ -286,6 +287,11 @@ export component ToolsPage inherits ScrollView {
                     Button {
                         text: "Verify existing backup";
                         clicked => { root.verify-backup(); }
+                    }
+
+                    Button {
+                        text: "Restore backup…";
+                        clicked => { root.restore-backup(); }
                     }
                 }
             }

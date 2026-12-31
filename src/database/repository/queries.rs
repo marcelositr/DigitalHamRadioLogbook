@@ -1,13 +1,14 @@
-use rusqlite::types::Value;
+use rusqlite::types::{FromSql, Value};
 use rusqlite::{params, params_from_iter, Result};
 
 use crate::domain::{
-    DStarMetadata, DmrMetadata, Ft8Metadata, ModeMetadata, Qso, YsfAccessType, YsfMetadata,
+    DStarMetadata, DmrAccessType, DmrCallType, DmrMetadata, Ft8Metadata, ModeMetadata, Qso,
+    YsfAccessType, YsfMetadata,
 };
 
 use super::{
-    map_qso, parse_stored_access_type, parse_stored_call_type, DmrFilter, DstarFilter, Ft8Filter,
-    QsoListItem, QsoPage, QsoRepository, QsoSelection, YsfFilter,
+    map_qso, DmrFilter, DstarFilter, Ft8Filter, QsoListItem, QsoPage, QsoRepository, QsoSelection,
+    YsfFilter, SPECIALIZED_MODES,
 };
 
 pub(super) struct SelectionSql {
@@ -570,7 +571,8 @@ const LIST_ITEM_SELECT: &str = "
            ds.qso_id, ds.reflector, ds.module, ds.mycall, ds.urcall,
            ds.rpt1, ds.rpt2, ds.notes,
            y.qso_id, y.room, y.wires_x_node, y.repeater, y.network,
-           y.access_type, y.tx_dg_id, y.rx_dg_id, y.notes
+           y.access_type, y.tx_dg_id, y.rx_dg_id, y.notes,
+           r.qso_id
     FROM qsos q
     LEFT JOIN dmr_metadata d ON d.qso_id = q.id
     LEFT JOIN digital_routes r ON r.qso_id = q.id
@@ -582,98 +584,276 @@ const DMR_OFFSET: usize = 16;
 const FT8_OFFSET: usize = 30;
 const DSTAR_OFFSET: usize = 38;
 const YSF_OFFSET: usize = 46;
+/// `digital_routes.qso_id`, appended after the YSF columns so the offsets
+/// above stay stable; used to detect a missing or extra DMR route.
+const ROUTE_OFFSET: usize = 55;
 
+/// Map one joined row to a list item, degrading an invalid stored record
+/// to a quarantined item (see [`QsoListItem::quarantine`]) instead of
+/// failing the whole page/selection/export because of a single bad row.
+/// This mapper therefore only returns `Err` for failures that are not
+/// attributable to the row itself; in practice every column read is
+/// tolerant, so a bad record always yields an item.
 fn map_qso_list_item(row: &rusqlite::Row<'_>) -> Result<QsoListItem> {
-    let qso = map_qso(row)?;
-    let has_dmr = row.get::<_, Option<i64>>(DMR_OFFSET)?.is_some();
-    let has_ft8 = row.get::<_, Option<i64>>(FT8_OFFSET)?.is_some();
-    let has_dstar = row.get::<_, Option<i64>>(DSTAR_OFFSET)?.is_some();
-    let has_ysf = row.get::<_, Option<i64>>(YSF_OFFSET)?.is_some();
+    let mut reasons: Vec<String> = Vec::new();
+    let qso = map_qso_tolerant(row, &mut reasons);
+
+    let has_dmr = column_present(row, DMR_OFFSET);
+    let has_route = column_present(row, ROUTE_OFFSET);
+    let has_ft8 = column_present(row, FT8_OFFSET);
+    let has_dstar = column_present(row, DSTAR_OFFSET);
+    let has_ysf = column_present(row, YSF_OFFSET);
     let metadata_count =
         usize::from(has_dmr) + usize::from(has_ft8) + usize::from(has_dstar) + usize::from(has_ysf);
     if metadata_count > 1 {
-        return Err(invalid_metadata(&qso, "multiple specialized metadata rows"));
+        reasons.push("multiple specialized metadata rows".to_owned());
+    }
+    if has_dmr && !has_route {
+        reasons.push("DMR metadata without its digital route".to_owned());
+    }
+    if has_route && !has_dmr {
+        reasons.push("digital route without DMR metadata".to_owned());
     }
 
-    let metadata = if has_dmr {
-        let call_type: String = row.get(23)?;
-        let access_type: String = row.get(24)?;
-        ModeMetadata::Dmr(DmrMetadata {
-            remote_dmr_id: row.get(17)?,
-            local_dmr_id: row.get(18)?,
-            talkgroup: row.get(19)?,
-            timeslot: row.get(20)?,
-            color_code: row.get(21)?,
-            network: row.get(22)?,
-            call_type: parse_stored_call_type(&call_type)?,
-            access_type: parse_stored_access_type(&access_type)?,
-            repeater_callsign: row.get(25)?,
-            hotspot: row.get(26)?,
-            rx_frequency_hz: row.get(27)?,
-            tx_frequency_hz: row.get(28)?,
-            notes: row.get(29)?,
-        })
-    } else if has_ft8 {
-        ModeMetadata::Ft8(Ft8Metadata {
-            snr_sent_db: row.get(31)?,
-            snr_received_db: row.get(32)?,
-            power_watts: row.get(33)?,
-            audio_frequency_hz: row.get(34)?,
-            source_software: row.get(35)?,
-            protocol: row.get(36)?,
-            final_message: row.get(37)?,
-        })
-    } else if has_dstar {
-        ModeMetadata::Dstar(DStarMetadata {
-            reflector: row.get(39)?,
-            module: row.get(40)?,
-            mycall: row.get(41)?,
-            urcall: row.get(42)?,
-            rpt1: row.get(43)?,
-            rpt2: row.get(44)?,
-            notes: row.get(45)?,
-        })
-    } else if has_ysf {
-        let access_type: String = row.get(YSF_OFFSET + 5)?;
-        ModeMetadata::Ysf(YsfMetadata {
-            room: row.get(YSF_OFFSET + 1)?,
-            wires_x_node: row.get(YSF_OFFSET + 2)?,
-            repeater: row.get(YSF_OFFSET + 3)?,
-            network: row.get(YSF_OFFSET + 4)?,
-            access_type: parse_ysf_access_type(&access_type)?,
-            tx_dg_id: row.get(YSF_OFFSET + 6)?,
-            rx_dg_id: row.get(YSF_OFFSET + 7)?,
-            notes: row.get(YSF_OFFSET + 8)?,
+    // Parse the single metadata row (if any) tolerantly: an unknown enum
+    // value, a NULL in a NOT NULL column or a numeric value outside the
+    // domain type's range quarantines the record instead of erroring.
+    let mut metadata = ModeMetadata::Generic;
+    if metadata_count == 1 {
+        let parsed = if has_dmr {
+            parse_dmr_metadata(row)
+        } else if has_ft8 {
+            parse_ft8_metadata(row)
+        } else if has_dstar {
+            parse_dstar_metadata(row)
+        } else {
+            parse_ysf_metadata(row)
+        };
+        match parsed {
+            Ok(parsed) => metadata = parsed,
+            Err(reason) => reasons.push(reason),
+        }
+    }
+
+    if reasons.is_empty() && !metadata.is_compatible_with(&qso.mode) {
+        reasons.push(
+            if metadata == ModeMetadata::Generic
+                && SPECIALIZED_MODES.contains(&qso.mode.trim().to_uppercase().as_str())
+            {
+                format!("mode {} is missing its specialized metadata", qso.mode)
+            } else {
+                format!(
+                    "mode {} and its specialized metadata are incompatible",
+                    qso.mode
+                )
+            },
+        );
+    }
+
+    if reasons.is_empty() {
+        Ok(QsoListItem {
+            qso,
+            metadata,
+            quarantine: None,
         })
     } else {
-        ModeMetadata::Generic
-    };
-    if !metadata.is_compatible_with(&qso.mode) {
-        return Err(invalid_metadata(&qso, "mode and metadata are incompatible"));
+        Ok(QsoListItem {
+            quarantine: Some(format!(
+                "QSO {} ({}) quarantined: {}",
+                qso.id,
+                qso.mode,
+                reasons.join("; ")
+            )),
+            qso,
+            metadata: ModeMetadata::Generic,
+        })
     }
-    Ok(QsoListItem { qso, metadata })
 }
 
-fn parse_ysf_access_type(value: &str) -> Result<YsfAccessType> {
-    value.parse().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            YSF_OFFSET + 5,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
+/// Presence test that cannot fail on a corrupt value: any non-NULL stored
+/// value counts as present, whatever its type.
+fn column_present(row: &rusqlite::Row<'_>, index: usize) -> bool {
+    matches!(row.get::<_, Option<Value>>(index), Ok(Some(_)))
 }
 
-fn invalid_metadata(qso: &Qso, reason: &str) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        6,
-        rusqlite::types::Type::Text,
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("QSO {} ({}) has {reason}", qso.id, qso.mode),
-        )
-        .into(),
+/// Read a required column, recording a quarantine reason and returning
+/// `None` when the stored value is NULL or cannot be mapped to `T`
+/// (wrong storage type or out of range for the domain type).
+fn required<T: FromSql>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    column: &str,
+    reasons: &mut Vec<String>,
+) -> Option<T> {
+    match row.get::<_, Option<T>>(index) {
+        Ok(Some(value)) => Some(value),
+        Ok(None) => {
+            reasons.push(format!("column {column} is NULL"));
+            None
+        }
+        Err(error) => {
+            reasons.push(format!("column {column} cannot be read: {error}"));
+            None
+        }
+    }
+}
+
+/// Read a nullable column; NULL is fine, an unmappable stored value
+/// records a quarantine reason and degrades to `None`.
+fn optional<T: FromSql>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    column: &str,
+    reasons: &mut Vec<String>,
+) -> Option<T> {
+    match row.get::<_, Option<T>>(index) {
+        Ok(value) => value,
+        Err(error) => {
+            reasons.push(format!("column {column} cannot be read: {error}"));
+            None
+        }
+    }
+}
+
+/// Like [`map_qso`], but every field degrades to a default with a recorded
+/// reason instead of failing, so one corrupt row cannot take down a page.
+fn map_qso_tolerant(row: &rusqlite::Row<'_>, reasons: &mut Vec<String>) -> Qso {
+    Qso {
+        id: required(row, 0, "qsos.id", reasons).unwrap_or_default(),
+        callsign: required(row, 1, "qsos.callsign", reasons).unwrap_or_default(),
+        datetime_start_utc: required(row, 2, "qsos.datetime_start_utc", reasons)
+            .unwrap_or_default(),
+        datetime_end_utc: optional(row, 3, "qsos.datetime_end_utc", reasons),
+        frequency_hz: required(row, 4, "qsos.frequency_hz", reasons).unwrap_or_default(),
+        band: optional(row, 5, "qsos.band", reasons),
+        mode: required(row, 6, "qsos.mode", reasons).unwrap_or_default(),
+        submode: optional(row, 7, "qsos.submode", reasons),
+        rst_sent: optional(row, 8, "qsos.rst_sent", reasons),
+        rst_received: optional(row, 9, "qsos.rst_received", reasons),
+        grid_locator: optional(row, 10, "qsos.grid_locator", reasons),
+        name: optional(row, 11, "qsos.name", reasons),
+        qth: optional(row, 12, "qsos.qth", reasons),
+        notes: required(row, 13, "qsos.notes", reasons).unwrap_or_default(),
+        created_at_utc: required(row, 14, "qsos.created_at_utc", reasons).unwrap_or_default(),
+        updated_at_utc: required(row, 15, "qsos.updated_at_utc", reasons).unwrap_or_default(),
+    }
+}
+
+/// Collect the reasons recorded while parsing one metadata row; any
+/// reason turns the parse into a quarantine cause.
+fn finish_metadata(
+    metadata: ModeMetadata,
+    reasons: Vec<String>,
+) -> std::result::Result<ModeMetadata, String> {
+    if reasons.is_empty() {
+        Ok(metadata)
+    } else {
+        Err(reasons.join("; "))
+    }
+}
+
+fn parse_dmr_metadata(row: &rusqlite::Row<'_>) -> std::result::Result<ModeMetadata, String> {
+    let mut reasons = Vec::new();
+    let call_type =
+        required::<String>(row, 23, "dmr_metadata.call_type", &mut reasons).and_then(|value| {
+            match value.parse::<DmrCallType>() {
+                Ok(parsed) => Some(parsed),
+                Err(error) => {
+                    reasons.push(format!("invalid DMR call_type {value:?}: {error}"));
+                    None
+                }
+            }
+        });
+    let access_type = required::<String>(row, 24, "digital_routes.access_type", &mut reasons)
+        .and_then(|value| match value.parse::<DmrAccessType>() {
+            Ok(parsed) => Some(parsed),
+            Err(error) => {
+                reasons.push(format!("invalid DMR access_type {value:?}: {error}"));
+                None
+            }
+        });
+    let metadata = DmrMetadata {
+        remote_dmr_id: optional(row, 17, "dmr_metadata.remote_dmr_id", &mut reasons),
+        local_dmr_id: optional(row, 18, "dmr_metadata.local_dmr_id", &mut reasons),
+        talkgroup: optional(row, 19, "dmr_metadata.talkgroup", &mut reasons),
+        timeslot: optional(row, 20, "dmr_metadata.timeslot", &mut reasons),
+        color_code: optional(row, 21, "dmr_metadata.color_code", &mut reasons),
+        network: optional(row, 22, "digital_routes.network", &mut reasons),
+        // Placeholders, discarded with the metadata when a reason was
+        // recorded above (the item degrades to Generic + quarantine).
+        call_type: call_type.unwrap_or(DmrCallType::Group),
+        access_type: access_type.unwrap_or(DmrAccessType::Simplex),
+        repeater_callsign: optional(row, 25, "digital_routes.repeater_callsign", &mut reasons),
+        hotspot: optional(row, 26, "digital_routes.hotspot", &mut reasons),
+        rx_frequency_hz: optional(row, 27, "dmr_metadata.rx_frequency_hz", &mut reasons),
+        tx_frequency_hz: optional(row, 28, "dmr_metadata.tx_frequency_hz", &mut reasons),
+        notes: required(row, 29, "dmr_metadata.notes", &mut reasons).unwrap_or_default(),
+    };
+    finish_metadata(ModeMetadata::Dmr(metadata), reasons)
+}
+
+fn parse_ft8_metadata(row: &rusqlite::Row<'_>) -> std::result::Result<ModeMetadata, String> {
+    let mut reasons = Vec::new();
+    let metadata = Ft8Metadata {
+        snr_sent_db: optional(row, 31, "ft8_metadata.snr_sent_db", &mut reasons),
+        snr_received_db: optional(row, 32, "ft8_metadata.snr_received_db", &mut reasons),
+        power_watts: optional(row, 33, "ft8_metadata.power_watts", &mut reasons),
+        audio_frequency_hz: optional(row, 34, "ft8_metadata.audio_frequency_hz", &mut reasons),
+        source_software: optional(row, 35, "ft8_metadata.source_software", &mut reasons),
+        protocol: optional(row, 36, "ft8_metadata.protocol", &mut reasons),
+        final_message: optional(row, 37, "ft8_metadata.final_message", &mut reasons),
+    };
+    finish_metadata(ModeMetadata::Ft8(metadata), reasons)
+}
+
+fn parse_dstar_metadata(row: &rusqlite::Row<'_>) -> std::result::Result<ModeMetadata, String> {
+    let mut reasons = Vec::new();
+    let metadata = DStarMetadata {
+        reflector: optional(row, 39, "dstar_metadata.reflector", &mut reasons),
+        module: optional(row, 40, "dstar_metadata.module", &mut reasons),
+        mycall: optional(row, 41, "dstar_metadata.mycall", &mut reasons),
+        urcall: optional(row, 42, "dstar_metadata.urcall", &mut reasons),
+        rpt1: optional(row, 43, "dstar_metadata.rpt1", &mut reasons),
+        rpt2: optional(row, 44, "dstar_metadata.rpt2", &mut reasons),
+        notes: required(row, 45, "dstar_metadata.notes", &mut reasons).unwrap_or_default(),
+    };
+    finish_metadata(ModeMetadata::Dstar(metadata), reasons)
+}
+
+fn parse_ysf_metadata(row: &rusqlite::Row<'_>) -> std::result::Result<ModeMetadata, String> {
+    let mut reasons = Vec::new();
+    let access_type = required::<String>(
+        row,
+        YSF_OFFSET + 5,
+        "ysf_metadata.access_type",
+        &mut reasons,
     )
+    .and_then(|value| match value.parse::<YsfAccessType>() {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            reasons.push(format!("invalid YSF access_type {value:?}: {error}"));
+            None
+        }
+    });
+    let metadata = YsfMetadata {
+        room: optional(row, YSF_OFFSET + 1, "ysf_metadata.room", &mut reasons),
+        wires_x_node: optional(
+            row,
+            YSF_OFFSET + 2,
+            "ysf_metadata.wires_x_node",
+            &mut reasons,
+        ),
+        repeater: optional(row, YSF_OFFSET + 3, "ysf_metadata.repeater", &mut reasons),
+        network: optional(row, YSF_OFFSET + 4, "ysf_metadata.network", &mut reasons),
+        // Placeholder, discarded with the metadata when a reason was
+        // recorded above (the item degrades to Generic + quarantine).
+        access_type: access_type.unwrap_or(YsfAccessType::Simplex),
+        tx_dg_id: optional(row, YSF_OFFSET + 6, "ysf_metadata.tx_dg_id", &mut reasons),
+        rx_dg_id: optional(row, YSF_OFFSET + 7, "ysf_metadata.rx_dg_id", &mut reasons),
+        notes: required(row, YSF_OFFSET + 8, "ysf_metadata.notes", &mut reasons)
+            .unwrap_or_default(),
+    };
+    finish_metadata(ModeMetadata::Ysf(metadata), reasons)
 }
 
 #[cfg(test)]
@@ -727,11 +907,20 @@ mod tests {
     }
 
     #[test]
-    fn mapper_rejects_missing_mismatched_and_multiple_specialized_metadata() {
+    fn mapper_quarantines_missing_mismatched_and_multiple_specialized_metadata() {
         let repository = QsoRepository::in_memory().unwrap();
+        // Seed a legacy invalid row directly: the generic insert path now
+        // rejects specialized modes, so this state can only come from an
+        // old/corrupt database.
         let missing = NewQso::new("PY2MISS", 1_700_000_001, 14_074_000, "FT8").unwrap();
-        repository.insert(&missing, 1_700_000_010).unwrap();
-        assert!(repository.selection_items(&QsoSelection::All).is_err());
+        super::super::insert_qso(&repository.connection, &missing, 1_700_000_010).unwrap();
+        let items = repository.selection_items(&QsoSelection::All).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].metadata, ModeMetadata::Generic);
+        assert!(items[0]
+            .quarantine
+            .as_deref()
+            .is_some_and(|reason| reason.contains("missing its specialized metadata")));
 
         repository.delete(repository.list().unwrap()[0].id).unwrap();
         let generic = NewQso::new("PY2BAD", 1_700_000_002, 145_500_000, "FM").unwrap();
@@ -740,7 +929,12 @@ mod tests {
             .connection
             .execute("INSERT INTO ft8_metadata(qso_id) VALUES (?1)", [qso_id])
             .unwrap();
-        assert!(repository.selection_items(&QsoSelection::All).is_err());
+        let items = repository.selection_items(&QsoSelection::All).unwrap();
+        assert_eq!(items[0].metadata, ModeMetadata::Generic);
+        assert!(items[0]
+            .quarantine
+            .as_deref()
+            .is_some_and(|reason| reason.contains("incompatible")));
 
         repository
             .connection
@@ -750,7 +944,125 @@ mod tests {
             .connection
             .execute("INSERT INTO dstar_metadata(qso_id) VALUES (?1)", [qso_id])
             .unwrap();
-        assert!(repository.selection_items(&QsoSelection::All).is_err());
+        let items = repository.selection_items(&QsoSelection::All).unwrap();
+        assert_eq!(items[0].metadata, ModeMetadata::Generic);
+        assert!(items[0]
+            .quarantine
+            .as_deref()
+            .is_some_and(|reason| reason.contains("multiple specialized metadata")));
+    }
+
+    #[test]
+    fn invalid_records_list_in_quarantine_without_dropping_the_page() {
+        let repository = QsoRepository::in_memory().unwrap();
+        let good = NewQso::new("PY2GOOD", 1_700_000_100, 145_500_000, "FM").unwrap();
+        repository.insert(&good, 1_700_000_200).unwrap();
+
+        // DMR metadata whose digital route was deleted.
+        let dmr_qso = NewQso::new("PY2NOROUTE", 1_700_000_101, 438_500_000, "DMR").unwrap();
+        let dmr = DmrMetadata {
+            remote_dmr_id: None,
+            local_dmr_id: None,
+            talkgroup: Some(724),
+            timeslot: Some(1),
+            color_code: Some(1),
+            network: None,
+            call_type: DmrCallType::Group,
+            access_type: DmrAccessType::Simplex,
+            repeater_callsign: None,
+            hotspot: None,
+            rx_frequency_hz: None,
+            tx_frequency_hz: None,
+            notes: String::new(),
+        };
+        let no_route_id = repository
+            .insert_dmr(&dmr_qso, &dmr, 1_700_000_200)
+            .unwrap();
+        repository
+            .connection
+            .execute(
+                "DELETE FROM digital_routes WHERE qso_id = ?1",
+                [no_route_id],
+            )
+            .unwrap();
+
+        // Extra digital route on a generic QSO.
+        let extra = NewQso::new("PY2EXTRA", 1_700_000_102, 145_500_000, "FM").unwrap();
+        let extra_id = repository.insert(&extra, 1_700_000_200).unwrap();
+        repository
+            .connection
+            .execute(
+                "INSERT INTO digital_routes(qso_id, access_type) VALUES (?1, 'simplex')",
+                [extra_id],
+            )
+            .unwrap();
+
+        // Unknown stored enum and out-of-range numerics, seeded past the
+        // CHECK constraints the way a corrupt/legacy database could hold
+        // them.
+        repository
+            .connection
+            .execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        let bad_enum = NewQso::new("PY2ENUM", 1_700_000_103, 145_562_500, "C4FM").unwrap();
+        let bad_enum_id = super::super::insert_qso(&repository.connection, &bad_enum, 1).unwrap();
+        repository
+            .connection
+            .execute(
+                "INSERT INTO ysf_metadata(qso_id, access_type) VALUES (?1, 'carrier-pigeon')",
+                [bad_enum_id],
+            )
+            .unwrap();
+        let bad_range = NewQso::new("PY2RANGE", 1_700_000_104, 14_074_000, "FT8").unwrap();
+        let bad_range_id = super::super::insert_qso(&repository.connection, &bad_range, 1).unwrap();
+        repository
+            .connection
+            .execute(
+                "INSERT INTO ft8_metadata(qso_id, snr_received_db, power_watts)
+                 VALUES (?1, 40000, -5)",
+                [bad_range_id],
+            )
+            .unwrap();
+        repository
+            .connection
+            .execute_batch("PRAGMA ignore_check_constraints = OFF;")
+            .unwrap();
+
+        // Wrong storage type in a QSO column.
+        let bad_type = NewQso::new("PY2TYPE", 1_700_000_105, 145_500_000, "FM").unwrap();
+        let bad_type_id = repository.insert(&bad_type, 1_700_000_200).unwrap();
+        repository
+            .connection
+            .execute(
+                "UPDATE qsos SET frequency_hz = 'not-a-number' WHERE id = ?1",
+                [bad_type_id],
+            )
+            .unwrap();
+
+        let page = repository.search_page("", 0, 100).unwrap();
+        assert_eq!(page.total, 6);
+        assert_eq!(page.items.len(), 6);
+        let by_callsign = |callsign: &str| {
+            page.items
+                .iter()
+                .find(|item| item.qso.callsign == callsign)
+                .unwrap_or_else(|| panic!("missing {callsign}"))
+        };
+        assert_eq!(by_callsign("PY2GOOD").quarantine, None);
+        for (callsign, reason_part) in [
+            ("PY2NOROUTE", "without its digital route"),
+            ("PY2EXTRA", "digital route without DMR metadata"),
+            ("PY2ENUM", "invalid YSF access_type"),
+            ("PY2RANGE", "ft8_metadata.snr_received_db"),
+            ("PY2TYPE", "qsos.frequency_hz"),
+        ] {
+            let item = by_callsign(callsign);
+            assert_eq!(item.metadata, ModeMetadata::Generic, "{callsign}");
+            let reason = item.quarantine.as_deref().unwrap_or_else(|| {
+                panic!("{callsign} should be quarantined");
+            });
+            assert!(reason.contains(reason_part), "{callsign}: {reason}");
+        }
     }
 
     #[test]
