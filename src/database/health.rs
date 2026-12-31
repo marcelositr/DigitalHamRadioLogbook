@@ -5,7 +5,15 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::migrations::CURRENT_SCHEMA_VERSION;
+use super::migrations::{schema_fingerprint_problems, CURRENT_SCHEMA_VERSION};
+
+// Collection caps: a forged or corrupt database must not be able to make
+// the health report (or the memory behind it) grow without bound.
+const MAX_QUICK_CHECK_MESSAGES: usize = 100;
+const MAX_MIGRATION_VERSIONS: usize = 64;
+const MAX_COUNTS_BY_MODE: usize = 256;
+const MAX_MODE_NAME_CHARS: usize = 64;
+const MAX_SCHEMA_OBJECTS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthStatus {
@@ -108,13 +116,21 @@ impl fmt::Display for HealthReport {
 pub fn inspect_database(path: &Path) -> HealthReport {
     let size = fs::metadata(path).ok().map(|metadata| metadata.len());
     let mut report = HealthReport::new(Some(path.to_path_buf()), size);
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    // No SQLITE_OPEN_URI: the path is a literal file name, so characters
+    // like '?' or '#' in it are never interpreted as URI parameters.
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
     match Connection::open_with_flags(path, flags) {
         Ok(connection) => {
-            if let Err(error) = connection.execute_batch("PRAGMA query_only = ON;") {
+            // trusted_schema=OFF stops views/triggers/CHECKs/defaults in a
+            // forged schema from invoking SQL functions while we inspect;
+            // query_only guarantees the inspection cannot modify anything.
+            // Both are set before any query touches the schema.
+            if let Err(error) =
+                connection.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")
+            {
                 report.finding(
                     "unreadable",
-                    format!("Could not enable query-only mode: {error}"),
+                    format!("Could not enable safe read-only mode: {error}"),
                 );
                 return report;
             }
@@ -126,31 +142,49 @@ pub fn inspect_database(path: &Path) -> HealthReport {
 }
 
 pub(crate) fn inspect_connection(connection: &Connection) -> HealthReport {
+    // The caller's live connection is not mutated (query_only would break
+    // later writes); the fingerprint and count queries below only read base
+    // tables and schema metadata, never views or triggers.
     let mut report = HealthReport::new(None, None);
     inspect_connection_into(connection, &mut report);
     report
 }
 
 fn inspect_connection_into(connection: &Connection, report: &mut HealthReport) {
-    let quick_check = match collect_strings(connection, "PRAGMA quick_check") {
-        Ok(messages) => messages,
+    // integrity_check with an error limit, and the collection itself capped,
+    // so a corrupt file cannot produce an unbounded report.
+    let (quick_check, quick_truncated) = match collect_strings_capped(
+        connection,
+        &format!("PRAGMA integrity_check({MAX_QUICK_CHECK_MESSAGES})"),
+        MAX_QUICK_CHECK_MESSAGES,
+    ) {
+        Ok(collected) => collected,
         Err(error) => {
             report.status = HealthStatus::InvalidOrCorrupt;
             report.finding(
                 "quick-check-failed",
-                format!("Quick check could not run: {error}"),
+                format!("Integrity check could not run: {error}"),
             );
             return;
         }
     };
-    let quick_ok = quick_check.len() == 1 && quick_check[0].eq_ignore_ascii_case("ok");
+    let quick_ok =
+        !quick_truncated && quick_check.len() == 1 && quick_check[0].eq_ignore_ascii_case("ok");
     report.quick_check_messages = quick_check;
     if !quick_ok {
-        report.finding("quick-check", "SQLite quick check reported a problem");
+        report.finding("quick-check", "SQLite integrity check reported a problem");
+    }
+    if quick_truncated {
+        report.finding(
+            "quick-check",
+            format!(
+                "Integrity check reported more than {MAX_QUICK_CHECK_MESSAGES} problems; list truncated"
+            ),
+        );
     }
 
-    let objects = match schema_objects(connection) {
-        Ok(objects) => objects,
+    let (objects, objects_truncated) = match schema_objects(connection) {
+        Ok(collected) => collected,
         Err(error) => {
             report.status = HealthStatus::InvalidOrCorrupt;
             report.finding(
@@ -160,6 +194,12 @@ fn inspect_connection_into(connection: &Connection, report: &mut HealthReport) {
             return;
         }
     };
+    if objects_truncated {
+        report.finding(
+            "schema-fingerprint",
+            format!("Too many schema objects (more than {MAX_SCHEMA_OBJECTS})"),
+        );
+    }
 
     if !objects.contains("table:schema_migrations") {
         report.status = HealthStatus::InvalidOrCorrupt;
@@ -167,13 +207,21 @@ fn inspect_connection_into(connection: &Connection, report: &mut HealthReport) {
         return;
     }
 
-    match collect_i64(
+    match collect_i64_capped(
         connection,
         "SELECT version FROM schema_migrations ORDER BY version",
+        MAX_MIGRATION_VERSIONS,
     ) {
-        Ok(versions) => {
-            report.schema_version = versions.last().copied();
+        Ok((versions, truncated)) => {
             report.migration_versions = versions;
+            if truncated {
+                report.finding(
+                    "migration-sequence",
+                    format!(
+                        "Too many migration versions (more than {MAX_MIGRATION_VERSIONS}); list truncated"
+                    ),
+                );
+            }
         }
         Err(error) => {
             report.finding(
@@ -184,76 +232,197 @@ fn inspect_connection_into(connection: &Connection, report: &mut HealthReport) {
             return;
         }
     }
+    match connection.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+        row.get::<_, Option<i64>>(0)
+    }) {
+        Ok(maximum) => report.schema_version = maximum,
+        Err(error) => {
+            report.finding(
+                "migration-unreadable",
+                format!("Migration metadata is invalid: {error}"),
+            );
+            report.status = HealthStatus::InvalidOrCorrupt;
+            return;
+        }
+    }
 
-    let sequence_ok = report.schema_version.is_some_and(|maximum| {
-        maximum >= 1 && report.migration_versions == (1..=maximum).collect::<Vec<_>>()
-    });
-    if !sequence_ok {
+    let versions_truncated = report
+        .findings
+        .iter()
+        .any(|finding| finding.code == "migration-sequence");
+    let sequence_ok = !versions_truncated
+        && report.schema_version.is_some_and(|maximum| {
+            maximum >= 1 && report.migration_versions == (1..=maximum).collect::<Vec<_>>()
+        });
+    if !sequence_ok && !versions_truncated {
         report.finding(
             "migration-sequence",
             "Migration versions are missing, duplicated, or out of sequence",
         );
     }
 
-    if let Some(version) = report.schema_version {
-        let expected_version = version.clamp(1, CURRENT_SCHEMA_VERSION);
-        for object in expected_objects(expected_version) {
-            if !objects.contains(object) {
-                report.finding(
-                    "missing-object",
-                    format!("Expected schema object is missing: {object}"),
-                );
+    let future = report
+        .schema_version
+        .is_some_and(|version| version > CURRENT_SCHEMA_VERSION);
+    if future {
+        // A newer schema is unknown territory: fingerprint, counts and
+        // invariants written for versions 1..=CURRENT would misclassify a
+        // legitimate future database as corrupt, so they are skipped and
+        // the database is reported as future-incompatible (unless the
+        // generic integrity/sequence checks above already failed).
+        report.status = if report.findings.is_empty() {
+            HealthStatus::FutureIncompatible
+        } else {
+            HealthStatus::InvalidOrCorrupt
+        };
+        return;
+    }
+
+    // Exact schema fingerprint for the claimed version: extra or forged
+    // objects, columns, foreign keys, CHECKs and indexes all fail by name.
+    if let Some(version) = report.schema_version.filter(|version| *version >= 1) {
+        match schema_fingerprint_problems(connection, version) {
+            Ok(problems) => {
+                for problem in problems {
+                    let code = if problem.starts_with("missing table")
+                        || problem.starts_with("missing index")
+                    {
+                        "missing-object"
+                    } else if problem.starts_with("unexpected") {
+                        "unexpected-object"
+                    } else {
+                        "schema-fingerprint"
+                    };
+                    report.finding(code, problem);
+                }
             }
+            Err(error) => report.finding(
+                "schema-fingerprint",
+                format!("Schema fingerprint check could not run: {error}"),
+            ),
         }
     }
 
-    report.foreign_key_violations =
-        scalar_u64(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check").ok();
-    if report.foreign_key_violations.is_some_and(|count| count > 0) {
-        report.finding("foreign-key", "Foreign key violations were found");
+    match scalar_u64(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check") {
+        Ok(count) => {
+            report.foreign_key_violations = Some(count);
+            if count > 0 {
+                report.finding("foreign-key", "Foreign key violations were found");
+            }
+        }
+        Err(error) => report.finding(
+            "foreign-key-check-failed",
+            format!("Foreign key check could not run: {error}"),
+        ),
     }
 
     if objects.contains("table:qsos") {
-        report.qso_count = scalar_u64(connection, "SELECT COUNT(*) FROM qsos").ok();
-        if let Ok(mut statement) =
-            connection.prepare("SELECT mode, COUNT(*) FROM qsos GROUP BY mode ORDER BY mode")
-        {
-            if let Ok(rows) = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) {
-                for row in rows.flatten() {
-                    report.counts_by_mode.insert(row.0, row.1);
-                }
-            }
+        match scalar_u64(connection, "SELECT COUNT(*) FROM qsos") {
+            Ok(count) => report.qso_count = Some(count),
+            Err(error) => report.finding(
+                "count-failed",
+                format!("QSO count could not be read: {error}"),
+            ),
         }
+        collect_counts_by_mode(connection, report);
         check_metadata_invariants(connection, &objects, report);
     }
     if objects.contains("table:adif_extra_fields") {
-        report.adif_extra_count =
-            scalar_u64(connection, "SELECT COUNT(*) FROM adif_extra_fields").ok();
+        match scalar_u64(connection, "SELECT COUNT(*) FROM adif_extra_fields") {
+            Ok(count) => report.adif_extra_count = Some(count),
+            Err(error) => report.finding(
+                "count-failed",
+                format!("ADIF extra field count could not be read: {error}"),
+            ),
+        }
     }
 
-    let invalid = !quick_ok
-        || !sequence_ok
-        || report.findings.iter().any(|finding| {
-            matches!(
-                finding.code,
-                "missing-object" | "foreign-key" | "metadata" | "dmr-route"
-            )
-        });
-    report.status = if invalid {
+    report.status = if !report.findings.is_empty() {
         HealthStatus::InvalidOrCorrupt
     } else if report
         .schema_version
-        .is_some_and(|v| v > CURRENT_SCHEMA_VERSION)
-    {
-        HealthStatus::FutureIncompatible
-    } else if report
-        .schema_version
-        .is_some_and(|v| v < CURRENT_SCHEMA_VERSION)
+        .is_some_and(|version| version < CURRENT_SCHEMA_VERSION)
     {
         HealthStatus::HealthyMigratableOld
     } else {
         HealthStatus::HealthyCurrent
     };
+}
+
+fn collect_counts_by_mode(connection: &Connection, report: &mut HealthReport) {
+    let sql = format!(
+        "SELECT mode, COUNT(*) FROM qsos GROUP BY mode ORDER BY mode LIMIT {}",
+        MAX_COUNTS_BY_MODE + 1
+    );
+    let mut statement = match connection.prepare(&sql) {
+        Ok(statement) => statement,
+        Err(error) => {
+            report.finding(
+                "count-failed",
+                format!("Counts by mode could not be read: {error}"),
+            );
+            return;
+        }
+    };
+    let rows = match statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }) {
+        Ok(rows) => rows,
+        Err(error) => {
+            report.finding(
+                "count-failed",
+                format!("Counts by mode could not be read: {error}"),
+            );
+            return;
+        }
+    };
+    for row in rows {
+        match row {
+            Ok((mode, count)) => {
+                if report.counts_by_mode.len() >= MAX_COUNTS_BY_MODE {
+                    report.finding(
+                        "counts-truncated",
+                        format!(
+                            "More than {MAX_COUNTS_BY_MODE} distinct modes; counts by mode truncated"
+                        ),
+                    );
+                    break;
+                }
+                // Cap the stored key length as well as the number of keys.
+                let mode: String = mode.chars().take(MAX_MODE_NAME_CHARS).collect();
+                report
+                    .counts_by_mode
+                    .insert(mode, u64::try_from(count).unwrap_or(0));
+            }
+            Err(error) => {
+                report.finding(
+                    "count-failed",
+                    format!("Counts by mode could not be read: {error}"),
+                );
+                break;
+            }
+        }
+    }
+}
+
+/// Run a COUNT(*) invariant: a positive count is a finding, and a failed
+/// query is a finding too instead of being silently treated as "no problem".
+fn check_count(
+    connection: &Connection,
+    sql: &str,
+    code: &'static str,
+    failed_code: &'static str,
+    message: impl Into<String>,
+    report: &mut HealthReport,
+) {
+    match scalar_u64(connection, sql) {
+        Ok(count) if count > 0 => report.finding(code, message),
+        Ok(_) => {}
+        Err(error) => report.finding(
+            failed_code,
+            format!("{} (check could not run: {error})", message.into()),
+        ),
+    }
 }
 
 fn check_metadata_invariants(
@@ -293,12 +462,14 @@ fn check_metadata_invariants(
         let sql = format!(
             "SELECT COUNT(*) FROM qsos q WHERE UPPER(q.mode) = '{mode}' AND NOT ({own} = 1{no_others}{route})"
         );
-        if scalar_u64(connection, &sql).is_ok_and(|count| count > 0) {
-            report.finding(
-                "metadata",
-                format!("{mode} metadata is missing, wrong, or multiple"),
-            );
-        }
+        check_count(
+            connection,
+            &sql,
+            "metadata",
+            "metadata-check-failed",
+            format!("{mode} metadata is missing, wrong, or multiple"),
+            report,
+        );
     }
 
     let sums = available
@@ -310,151 +481,105 @@ fn check_metadata_invariants(
         let generic = format!(
             "SELECT COUNT(*) FROM qsos q WHERE UPPER(q.mode) NOT IN ('DMR','FT8','DSTAR','C4FM') AND ({sums}) <> 0"
         );
-        if scalar_u64(connection, &generic).is_ok_and(|count| count > 0) {
-            report.finding("metadata", "Generic-mode QSOs have specialized metadata");
-        }
+        check_count(
+            connection,
+            &generic,
+            "metadata",
+            "metadata-check-failed",
+            "Generic-mode QSOs have specialized metadata",
+            report,
+        );
     }
     if objects.contains("table:digital_routes") {
-        if scalar_u64(
+        check_count(
             connection,
             "SELECT COUNT(*) FROM qsos q WHERE UPPER(q.mode) <> 'DMR' AND EXISTS (SELECT 1 FROM digital_routes r WHERE r.qso_id = q.id)",
-        )
-        .is_ok_and(|count| count > 0)
-        {
-            report.finding("dmr-route", "A non-DMR QSO has a DMR route");
-        }
-        if objects.contains("table:dmr_metadata")
-            && scalar_u64(
+            "dmr-route",
+            "dmr-route-check-failed",
+            "A non-DMR QSO has a DMR route",
+            report,
+        );
+        if objects.contains("table:dmr_metadata") {
+            check_count(
                 connection,
                 "SELECT COUNT(*) FROM qsos q WHERE UPPER(q.mode) = 'DMR' AND ((SELECT COUNT(*) FROM dmr_metadata m WHERE m.qso_id = q.id) <> (SELECT COUNT(*) FROM digital_routes r WHERE r.qso_id = q.id))",
-            )
-            .is_ok_and(|count| count > 0)
-        {
-            report.finding("dmr-route", "DMR metadata and route counts do not match");
+                "dmr-route",
+                "dmr-route-check-failed",
+                "DMR metadata and route counts do not match",
+                report,
+            );
         }
     }
 }
 
-fn schema_objects(connection: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+fn schema_objects(connection: &Connection) -> rusqlite::Result<(BTreeSet<String>, bool)> {
     let mut statement = connection.prepare(
-        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'",
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' LIMIT ?1",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map([(MAX_SCHEMA_OBJECTS + 1) as i64], |row| {
         Ok(format!(
             "{}:{}",
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?
         ))
     })?;
-    rows.collect()
-}
-
-fn expected_objects(version: i64) -> Vec<&'static str> {
-    const V1: &[&str] = &[
-        "table:schema_migrations",
-        "table:qsos",
-        "index:idx_qsos_callsign",
-        "index:idx_qsos_datetime_start",
-        "index:idx_qsos_mode",
-    ];
-    const V2: &[&str] = &[
-        "table:schema_migrations",
-        "table:qsos",
-        "table:digital_routes",
-        "table:dmr_metadata",
-        "index:idx_qsos_callsign",
-        "index:idx_qsos_datetime_start",
-        "index:idx_qsos_mode",
-        "index:idx_dmr_metadata_remote_id",
-        "index:idx_dmr_metadata_talkgroup",
-    ];
-    const V3: &[&str] = &[
-        "table:schema_migrations",
-        "table:qsos",
-        "table:digital_routes",
-        "table:dmr_metadata",
-        "table:ft8_metadata",
-        "index:idx_qsos_callsign",
-        "index:idx_qsos_datetime_start",
-        "index:idx_qsos_mode",
-        "index:idx_dmr_metadata_remote_id",
-        "index:idx_dmr_metadata_talkgroup",
-        "index:idx_ft8_metadata_snr_received",
-    ];
-    const V4: &[&str] = &[
-        "table:schema_migrations",
-        "table:qsos",
-        "table:digital_routes",
-        "table:dmr_metadata",
-        "table:ft8_metadata",
-        "table:adif_extra_fields",
-        "index:idx_qsos_callsign",
-        "index:idx_qsos_datetime_start",
-        "index:idx_qsos_mode",
-        "index:idx_dmr_metadata_remote_id",
-        "index:idx_dmr_metadata_talkgroup",
-        "index:idx_ft8_metadata_snr_received",
-    ];
-    const V5_PLUS: &[&str] = &[
-        "table:schema_migrations",
-        "table:qsos",
-        "table:digital_routes",
-        "table:dmr_metadata",
-        "table:ft8_metadata",
-        "table:adif_extra_fields",
-        "index:idx_qsos_callsign",
-        "index:idx_qsos_datetime_start",
-        "index:idx_qsos_mode",
-        "index:idx_dmr_metadata_remote_id",
-        "index:idx_dmr_metadata_talkgroup",
-        "index:idx_ft8_metadata_snr_received",
-        "index:idx_qsos_datetime_start_id_desc",
-        "index:idx_qsos_mode_datetime_start_id_desc",
-        "index:idx_qsos_callsign_nocase",
-        "index:idx_qsos_grid_locator_nocase",
-        "index:idx_qsos_band_nocase",
-        "index:idx_dmr_metadata_local_id",
-        "index:idx_dmr_metadata_timeslot",
-        "index:idx_digital_routes_network_nocase",
-        "index:idx_digital_routes_repeater_nocase",
-        "index:idx_digital_routes_hotspot_nocase",
-    ];
-    const V6: &[&str] = &[
-        "table:dstar_metadata",
-        "index:idx_dstar_metadata_reflector_nocase",
-        "index:idx_dstar_metadata_module_nocase",
-        "index:idx_dstar_metadata_rpt1_nocase",
-    ];
-    const V7: &[&str] = &[
-        "table:ysf_metadata",
-        "index:idx_ysf_metadata_tx_dg_id",
-        "index:idx_ysf_metadata_rx_dg_id",
-    ];
-    match version {
-        1 => V1.to_vec(),
-        2 => V2.to_vec(),
-        3 => V3.to_vec(),
-        4 => V4.to_vec(),
-        5 => V5_PLUS.to_vec(),
-        6 => V5_PLUS.iter().chain(V6).copied().collect(),
-        _ => V5_PLUS.iter().chain(V6).chain(V7).copied().collect(),
+    let mut objects = BTreeSet::new();
+    let mut truncated = false;
+    for row in rows {
+        if objects.len() >= MAX_SCHEMA_OBJECTS {
+            truncated = true;
+            break;
+        }
+        objects.insert(row?);
     }
+    Ok((objects, truncated))
 }
 
-fn collect_strings(connection: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
+/// Collect at most `cap` strings; the boolean reports whether more existed.
+fn collect_strings_capped(
+    connection: &Connection,
+    sql: &str,
+    cap: usize,
+) -> rusqlite::Result<(Vec<String>, bool)> {
     let mut statement = connection.prepare(sql)?;
-    let values = statement.query_map([], |row| row.get(0))?.collect();
-    values
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut values = Vec::new();
+    let mut truncated = false;
+    for row in rows {
+        if values.len() >= cap {
+            truncated = true;
+            break;
+        }
+        values.push(row?);
+    }
+    Ok((values, truncated))
 }
 
-fn collect_i64(connection: &Connection, sql: &str) -> rusqlite::Result<Vec<i64>> {
-    let mut statement = connection.prepare(sql)?;
-    let values = statement.query_map([], |row| row.get(0))?.collect();
-    values
+/// Collect at most `cap` integers; the boolean reports whether more existed.
+fn collect_i64_capped(
+    connection: &Connection,
+    sql: &str,
+    cap: usize,
+) -> rusqlite::Result<(Vec<i64>, bool)> {
+    let sql = format!("{sql} LIMIT {}", cap + 1);
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+    let mut values = Vec::new();
+    let mut truncated = false;
+    for row in rows {
+        if values.len() >= cap {
+            truncated = true;
+            break;
+        }
+        values.push(row?);
+    }
+    Ok((values, truncated))
 }
 
 fn scalar_u64(connection: &Connection, sql: &str) -> rusqlite::Result<u64> {
-    connection.query_row(sql, [], |row| row.get(0))
+    // rusqlite 0.44 removed u64/usize FromSql; COUNT(*) is never negative.
+    let value: i64 = connection.query_row(sql, [], |row| row.get(0))?;
+    Ok(u64::try_from(value).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -685,5 +810,135 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.code == "dmr-route"));
+    }
+    #[test]
+    fn detects_forged_trigger_and_extra_table_by_name() {
+        for (ddl, expected) in [
+            (
+                "CREATE TRIGGER forged_trigger AFTER INSERT ON qsos BEGIN SELECT 1; END",
+                "unexpected trigger forged_trigger",
+            ),
+            (
+                "CREATE TABLE forged_table (id INTEGER)",
+                "unexpected table forged_table",
+            ),
+            (
+                "CREATE VIEW forged_view AS SELECT id FROM qsos",
+                "unexpected view forged_view",
+            ),
+        ] {
+            let database = TestDb::current();
+            database.connect().execute_batch(ddl).unwrap();
+            let report = inspect_database(&database.0);
+            assert_eq!(report.status, HealthStatus::InvalidOrCorrupt, "{ddl}");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "unexpected-object"
+                        && finding.message.contains(expected)),
+                "{ddl}: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn future_schema_with_new_objects_is_not_called_corrupt() {
+        let database = TestDb::current();
+        database
+            .connect()
+            .execute_batch(
+                "INSERT INTO schema_migrations VALUES (8, 1);
+                 CREATE TABLE future_table (id INTEGER);",
+            )
+            .unwrap();
+        let report = inspect_database(&database.0);
+        assert_eq!(report.status, HealthStatus::FutureIncompatible);
+    }
+
+    #[test]
+    fn path_with_uri_characters_is_a_literal_file_name() {
+        let database = TestDb::new();
+        let literal = database.0.with_file_name(format!(
+            "{}?mode=rw#fragment.sqlite",
+            database.0.file_stem().unwrap().to_str().unwrap()
+        ));
+        let database = TestDb(literal);
+        let mut connection = Connection::open(&database.0).unwrap();
+        migrations::run(&mut connection).unwrap();
+        drop(connection);
+
+        let report = inspect_database(&database.0);
+        assert_eq!(report.status, HealthStatus::HealthyCurrent);
+        assert_eq!(report.schema_version, Some(CURRENT_SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn check_errors_become_findings_instead_of_silence() {
+        let database = TestDb::current();
+        database
+            .connect()
+            .execute_batch("ALTER TABLE qsos RENAME COLUMN mode TO mode_old;")
+            .unwrap();
+        let report = inspect_database(&database.0);
+        assert_eq!(report.status, HealthStatus::InvalidOrCorrupt);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "count-failed"),
+            "{:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "metadata-check-failed"),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn collections_are_capped() {
+        // Migration versions.
+        let database = TestDb::current();
+        let connection = database.connect();
+        for version in 100..220 {
+            connection
+                .execute("INSERT INTO schema_migrations VALUES (?1, 1)", [version])
+                .unwrap();
+        }
+        drop(connection);
+        let report = inspect_database(&database.0);
+        assert_eq!(report.migration_versions.len(), MAX_MIGRATION_VERSIONS);
+        assert_eq!(report.status, HealthStatus::InvalidOrCorrupt);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "migration-sequence"));
+
+        // Counts by mode.
+        let database = TestDb::current();
+        let connection = database.connect();
+        for index in 0..(MAX_COUNTS_BY_MODE + 50) {
+            connection
+                .execute(
+                    "INSERT INTO qsos (callsign, datetime_start_utc, frequency_hz, mode, created_at_utc, updated_at_utc)
+                     VALUES ('PY2CAP', 1, 100, ?1, 1, 1)",
+                    [format!("MODE{index:04}")],
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let report = inspect_database(&database.0);
+        assert_eq!(report.counts_by_mode.len(), MAX_COUNTS_BY_MODE);
+        assert_eq!(report.status, HealthStatus::InvalidOrCorrupt);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "counts-truncated"));
     }
 }

@@ -438,8 +438,8 @@ fn seed_database(repository: &QsoRepository, count: usize) -> rusqlite::Result<(
                     1_000_000 + index as i64,
                     2_000_000 + index as i64,
                     [724, 9, 91, 3100][mode_index % 4],
-                    1 + mode_index % 2,
-                    mode_index % 16,
+                    1 + (mode_index % 2) as i64,
+                    (mode_index % 16) as i64,
                     format!("DMR stress {index}"),
                 ])?;
             } else if mode == "FT8" {
@@ -447,8 +447,8 @@ fn seed_database(repository: &QsoRepository, count: usize) -> rusqlite::Result<(
                     qso_id,
                     -20 + (index % 41) as i64,
                     -20 + ((index * 7) % 41) as i64,
-                    5 + index % 95,
-                    300 + index % 2_700,
+                    5 + (index % 95) as i64,
+                    300 + (index % 2_700) as i64,
                 ])?;
             } else if mode == "DSTAR" {
                 dstar_statement.execute(params![
