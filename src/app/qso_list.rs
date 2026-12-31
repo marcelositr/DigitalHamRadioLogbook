@@ -236,14 +236,20 @@ pub(crate) fn refresh_rows(ui: &MainWindow, items: Vec<QsoListItem>) -> Result<(
                 ModeMetadata::Ysf(metadata) => (None, None, None, Some(metadata)),
                 ModeMetadata::Generic => (None, None, None, None),
             };
-            let datetime = format_utc_datetime(qso.datetime_start_utc)?;
-            let route_summary = dmr
-                .as_ref()
-                .map(format_dmr_route)
-                .or_else(|| ft8.as_ref().map(format_ft8_summary))
-                .or_else(|| dstar.as_ref().map(format_dstar_summary))
-                .or_else(|| ysf.as_ref().map(format_ysf_summary))
-                .unwrap_or_default();
+            // A quarantined record (or an out-of-range stored timestamp)
+            // must not take down the whole page: show what is readable
+            // and put the quarantine reason where the route summary goes.
+            let datetime = format_utc_datetime(qso.datetime_start_utc).unwrap_or_default();
+            let route_summary = match &item.quarantine {
+                Some(reason) => format!("⚠ Quarantined: {reason}"),
+                None => dmr
+                    .as_ref()
+                    .map(format_dmr_route)
+                    .or_else(|| ft8.as_ref().map(format_ft8_summary))
+                    .or_else(|| dstar.as_ref().map(format_dstar_summary))
+                    .or_else(|| ysf.as_ref().map(format_ysf_summary))
+                    .unwrap_or_default(),
+            };
             Ok(QsoRow {
                 id: SharedString::from(qso.id.to_string()),
                 callsign: qso.callsign.into(),
