@@ -1726,7 +1726,7 @@ Não adicionar threads sem necessidade.
 
 Operações rápidas podem ocorrer normalmente.
 
-Operações potencialmente demoradas deverão futuramente sair da thread da UI.
+Operações potencialmente demoradas rodam fora da thread da UI (entregue na Fase 5 da auditoria de 2026-12-31): preview/importação/exportação ADIF, backup, health, verificação e restore executam numa worker thread single-flight, com estado busy, cancelamento cooperativo e token de geração contra clique repetido.
 
 Exemplo:
 

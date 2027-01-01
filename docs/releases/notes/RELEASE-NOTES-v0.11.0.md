@@ -1,6 +1,6 @@
 # Digital Ham Radio Logbook v0.11.0
 
-> **Status:** draft / unreleased stable version. `v0.11.0-RC1` remains published as a GitHub **Pre-release**; `v0.11.0-RC2` is being prepared from the approved post-RC1 source state. This document does not declare the final `v0.11.0` release approved or published.
+> **Status:** draft / unreleased stable version. `v0.11.0-RC1` and `v0.11.0-RC2` remain immutable historical prereleases; `v0.11.0-RC3` (`0.11.0-rc.3`, closing the 42-finding deep audit) is the current candidate. This document does not declare the final `v0.11.0` release approved or published.
 
 ## Slint-native desktop UI release
 
@@ -55,7 +55,7 @@ Tools groups ADIF, data health and database backup. Settings groups Appearance, 
 
 After RC1 publication, the Logbook still exposed clipping/compression at the documented `1050×680` reference size, including the advanced-filter workspace. Commit `c3ffd3dd49d2dc18ef3b7cf227e77217b47cc7c4` corrected that layout without changing backend, SQLite, migrations, ADIF, configuration or domain behavior.
 
-The maintainer then ran the corrected real application locally and reported the test as approved on 2026-08-29. That approval authorizes promotion of the corrected source state to RC2. The exact packaged RC2 artifact remains subject to the release-candidate artifact gate before publication.
+The maintainer then ran the corrected real application locally and reported the test as approved on 2026-08-29. That approval authorized promotion of the corrected source state to RC2 at the time; RC2 has since been superseded by RC3 as the current candidate.
 
 The same post-RC1 period also consolidated `main` as the single permanent branch and hardened repository release/security governance. Those changes are administrative/release-engineering changes rather than product features.
 
@@ -69,7 +69,7 @@ Repository engineering documentation is organized under `docs/architecture/`, `d
 
 - SQLite remains the source of truth.
 - Schema remains **version 7**.
-- No migration was added for the UI reconstruction or RC2 promotion.
+- No migration was added for the UI reconstruction, the RC2 promotion or the RC3 audit corrections.
 - Historical schema inputs and migration behavior remain unchanged.
 - Automatic downgrade remains unsupported.
 
@@ -85,7 +85,7 @@ Repository engineering documentation is organized under `docs/architecture/`, `d
 - Slint remains the GUI toolkit.
 - Rust remains the application language.
 - SQLite/rusqlite remains the persistence layer.
-- RC2 preparation does not introduce a runtime dependency update.
+- RC3 does update runtime dependencies as part of the audit corrections (rusqlite 0.44, rfd 0.18, Slint 1.19); see the RC3 notes.
 - No replacement with Tauri, Electron, Qt or GTK was performed.
 
 ### Configuration
@@ -94,13 +94,13 @@ The appearance color scheme is stored retrocompatibly in `config.toml`; older fi
 
 ## Validation state
 
-The v0.11 line is protected by repository CI covering formatting/Clippy, active tests/build, Linux packaging smoke, historical schemas 0–7 and documentation integrity. Dependency-sensitive RustSec checks are reviewed separately and the current audit has no known vulnerability blocking RC2; informational unmaintained transitive dependencies are tracked in issue #10.
+The v0.11 line is protected by repository CI covering formatting/Clippy, active tests/build, Linux packaging smoke, historical schemas 0–7 and documentation integrity. Dependency-sensitive RustSec checks are reviewed separately and the current audit has no known vulnerability blocking RC3; informational unmaintained transitive dependencies are tracked in issue #10.
 
-The corrected post-RC1 source state passed the maintainer's local application test. RC2 still requires validation of the exact generated package set before its annotated tag and GitHub prerelease are created.
+The corrected post-RC1 source state passed the maintainer's local application test. RC3 still requires validation of the exact generated package set before its annotated tag and GitHub prerelease are created by the maintainer.
 
 ## Manual validation before stable release
 
-Technical CI and RC2 acceptance do not replace the formal stable-release visual evidence. Before final `v0.11.0` is declared stable, the authoritative checklist in `docs/quality/VISUAL-QA-v0.11.md` should explicitly record the required System, Light and Dark visual matrix at `1050×680` rather than infer unchecked items from the RC2 promotion test.
+Technical CI and RC acceptance do not replace the formal stable-release visual evidence. Before final `v0.11.0` is declared stable, the authoritative checklist in `docs/quality/VISUAL-QA-v0.11.md` should explicitly record the required System, Light and Dark visual matrix at `1050×680` rather than infer unchecked items from the RC promotion tests.
 
 Immediate visual failures remain unintended clipping, overlapping labels/controls, borders crossing inputs, truncated essential buttons, inaccessible content, broken focus/navigation or unreadable essential states.
 
@@ -110,6 +110,6 @@ This cycle deliberately does **not** add another mode, alter QSO semantics, chan
 
 ## Release status
 
-`v0.11.0-RC1` remains an immutable historical prerelease. `v0.11.0-RC2` is the next candidate and must be built once from the exact approved merged commit, validated, then tagged and published as a GitHub **Pre-release** without rebuilding or moving RC1.
+`v0.11.0-RC1` and `v0.11.0-RC2` remain immutable historical prereleases. `v0.11.0-RC3` is the current candidate and must be built once from the exact approved merged commit, validated, then tagged and published as a GitHub **Pre-release** by the maintainer, without rebuilding or moving RC1/RC2.
 
 The final `v0.11.0` release has **not** been published. Final publication still requires the normal project release discipline and explicit maintainer approval.
