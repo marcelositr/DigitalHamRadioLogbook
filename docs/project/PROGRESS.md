@@ -4,6 +4,11 @@
 
 Este arquivo é o checkpoint persistente do projeto. Ao retomar o trabalho, ler `SPEC.md` e este arquivo antes de modificar código.
 
+## Checkpoint v0.11.0-RC3
+
+- Auditoria profunda de 42 achados fechada em 6 fases (recuperação, dependências, ADIF/domínio, UI/concorrência, gates/fechamento); versão `0.11.0-rc.3`, estável aguardando uso real sem susto.
+- Tag e release são do mantenedor, a partir do commit aprovado.
+
 ## Checkpoint v0.11.0-RC2
 
 - Baseline pós-RC1 aprovado: `main` em `c3ffd3dd49d2dc18ef3b7cf227e77217b47cc7c4`.

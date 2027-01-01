@@ -16,11 +16,16 @@ LIVE_MARKDOWN = [
     *sorted((ROOT / "docs" / "architecture").glob("*.md")),
     *sorted((ROOT / "docs" / "data").glob("*.md")),
     *sorted((ROOT / "docs" / "operations").glob("*.md")),
-    ROOT / "docs" / "quality" / "VISUAL-QA-v0.11.md",
+    *sorted((ROOT / "docs" / "project").glob("*.md")),
+    *sorted((ROOT / "docs" / "quality").glob("*.md")),
     ROOT / "docs" / "releases" / "CHANGELOG.md",
     ROOT / "docs" / "releases" / "PRE-1.0-READINESS.md",
     ROOT / "docs" / "releases" / "RELEASE-CHECKLIST.md",
 ]
+# Documented exclusion: docs/releases/notes/*.md are historical snapshots of
+# each version; their links and version mentions are preserved as published
+# and intentionally not freshness-checked. External links are not fetched
+# (no network in CI); the wiki is a mirror, the repo docs are the source.
 
 REQUIRED_DOC_DIRS = {
     "architecture",
@@ -66,6 +71,47 @@ def validate_structure(errors: list[str]) -> None:
         errors.append("missing docs/README.md documentation index")
 
 
+def heading_anchors(path: Path) -> set[str]:
+    """GitHub-style anchors for ATX headings in a Markdown file."""
+    anchors: set[str] = set()
+    seen: dict[str, int] = {}
+    text = strip_fenced_code(path.read_text(encoding="utf-8"))
+    for line in text.splitlines():
+        match = re.match(r"#{1,6}\s+(.*?)\s*#*\s*$", line)
+        if not match:
+            continue
+        slug = match.group(1).strip().lower()
+        slug = re.sub(r"[^\w\- ]", "", slug, flags=re.UNICODE)
+        slug = slug.replace(" ", "-")
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        anchors.add(slug if count == 0 else f"{slug}-{count}")
+    return anchors
+
+
+def validate_version_sync(errors: list[str]) -> None:
+    """Cargo version, README, appdata and CHANGELOG must agree (finding 42)."""
+    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version = "([^"]+)"', cargo, re.MULTILINE)
+    if not match:
+        errors.append("Cargo.toml has no package version")
+        return
+    version = match.group(1)
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    if version not in readme:
+        errors.append(f"README.md does not mention Cargo version {version}")
+    appdata = next((ROOT / "assets").glob("*.appdata.xml"), None)
+    if appdata is None or f'version="{version}"' not in appdata.read_text(
+        encoding="utf-8"
+    ):
+        errors.append(f"appdata.xml does not declare version {version}")
+    changelog = (ROOT / "docs" / "releases" / "CHANGELOG.md").read_text(
+        encoding="utf-8"
+    )
+    if f"## [{version}]" not in changelog:
+        errors.append(f"CHANGELOG.md has no section for {version}")
+
+
 def validate_links(errors: list[str]) -> int:
     checked = 0
 
@@ -83,8 +129,12 @@ def validate_links(errors: list[str]) -> int:
             if target.startswith(("http://", "https://", "mailto:", "tel:")):
                 continue
 
-            target_without_fragment = target.split("#", 1)[0]
+            target_without_fragment, _, fragment = target.partition("#")
             if not target_without_fragment:
+                if fragment and fragment not in heading_anchors(source):
+                    errors.append(
+                        f"{source.relative_to(ROOT)} has broken anchor: {target}"
+                    )
                 continue
 
             resolved = (source.parent / target_without_fragment).resolve()
@@ -101,6 +151,11 @@ def validate_links(errors: list[str]) -> int:
                 errors.append(
                     f"{source.relative_to(ROOT)} has broken relative link: {target}"
                 )
+            elif fragment and resolved.suffix == ".md":
+                if fragment not in heading_anchors(resolved):
+                    errors.append(
+                        f"{source.relative_to(ROOT)} has broken anchor: {target}"
+                    )
 
     return checked
 
@@ -108,6 +163,7 @@ def validate_links(errors: list[str]) -> int:
 def main() -> int:
     errors: list[str] = []
     validate_structure(errors)
+    validate_version_sync(errors)
     checked = validate_links(errors)
 
     if errors:

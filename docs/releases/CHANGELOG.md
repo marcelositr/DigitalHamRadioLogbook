@@ -6,6 +6,12 @@ Este projeto segue [Semantic Versioning](https://semver.org/). As release notes 
 
 ## [Unreleased]
 
+## [0.11.0-rc.3] - 2026-12-31
+
+**Pre-release:** terceiro candidato público da linha v0.11, fechando a auditoria profunda de 42 achados em 6 fases. Não é a 0.11.0 estável: ressalvas registradas nas fases e ausência de uso real deste candidato mantêm a promoção estável aguardando evidência.
+
+Release notes: [`notes/RELEASE-NOTES-v0.11.0-RC3.md`](notes/RELEASE-NOTES-v0.11.0-RC3.md).
+
 ### Fixed
 
 - auditoria profunda, Fase 2 (recuperação e integridade): QSO inconsistente entra em quarentena sinalizada na listagem em vez de derrubar a abertura, a lista e a exportação; escrita genérica rejeita modo especializado na origem;
@@ -13,6 +19,7 @@ Este projeto segue [Semantic Versioning](https://semver.org/). As release notes 
 - snapshot rotativo automático (startup, pré-migração e pré-importação ADIF, retenção de 5) e restore assistido em Tools com verificação, snapshot do atual, validação de sidecars e restart;
 - backup publicável em FAT/exFAT sem sobrescrever, caminho sem interpretação URI e temporário imprevisível; `busy_timeout`, WAL e `synchronous=FULL` explícitos, instância única, diretório `0700`, banco desaparecido avisa em vez de abrir vazio e abertura read-only em mídia somente-leitura com schema atual.
 - auditoria profunda, Fase 5 (UI, concorrência e superfície): preview/import/export ADIF, backup, health, verificação e restore rodam em worker thread com conexão própria, estado busy, cancelamento cooperativo e token de geração (clique repetido não executa duas vezes nem sobre formulário limpo); falha de startup abre janela de erro com caminho, orientação e log, e config corrompida vai para quarentena com defaults e aviso em vez de morte silenciosa; edição de QSO com concorrência otimista (`updated_at`) conflita em vez de sobrescrever; busca/filtro/clear só mudam a UI após sucesso e o export rotula a query efetiva; import confirmado com refresh falho reporta sucesso com aviso; save de config preserva symlink de dotfiles e chaves desconhecidas; caminho não-UTF8 de diálogo é recusado com erro claro e `~`/relativo normalizam igual em import/export/backup; template de URL é parseado (placeholder só em path/query, sem userinfo) com host visível ao abrir; modo genérico com metadata especializada preenchida exige confirmação antes de descartar; log em arquivo com nível (`DHRL_LOG_LEVEL`) e rotação, casts saturados no preview.
+- auditoria profunda, Fase 6 (gates e fechamento): piso duro do audit (vulnerabilidade, unsound e yanked reprovam; unmaintained reportado), fuzz agendado com corpus de sementes versionado e lock do fuzz sob Dependabot/audit, release só de `main`/tag com environment de aprovação, notes da versão exata, atestação + SBOM, sem cache no job de release, deb/AppImage com timestamps normalizados e `Depends` via `dpkg-shlibdeps`, build `--release` e packaging real em CI, job semanal de stress, gate de docs com âncoras e sincronia de versão (README/appdata/CHANGELOG × Cargo).
 - auditoria profunda, Fase 4 (ADIF e domínio): importação limitada a 64 MiB/200 mil QSOs com arquivo regular obrigatório, Latin-1/UTF-16 transcodificados com aviso, validação canônica compartilhada, aliases YSF/D-STAR, `BAND` sem `FREQ`, `TX_PWR` decimal, submode/fim do QSO preservados, duplicado com tolerância de 60 s/1 kHz e merge que preenche campos vazios, edição preservando RX/TX do DMR e extras privados, busca sem curingas `%`/`_` e exportação sem sobrescrever nem abortar por um registro ruim.
 
 ## [0.11.0-rc.2] - 2026-08-29

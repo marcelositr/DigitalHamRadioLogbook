@@ -40,6 +40,9 @@ APPIMAGETOOL=${APPIMAGETOOL:-appimagetool}
 command -v dpkg-deb >/dev/null 2>&1 || { printf 'Required tool not found: dpkg-deb\n' >&2; exit 1; }
 command -v "$APPIMAGETOOL" >/dev/null 2>&1 || { printf 'Required tool not found: %s\n' "$APPIMAGETOOL" >&2; exit 1; }
 command -v sha256sum >/dev/null 2>&1 || { printf 'Required tool not found: sha256sum\n' >&2; exit 1; }
+command -v dpkg-shlibdeps >/dev/null 2>&1 || { printf 'Required tool not found: dpkg-shlibdeps (dpkg-dev)\n' >&2; exit 1; }
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
+export SOURCE_DATE_EPOCH
 
 for source in \
     "$SCRIPT_DIR/$APP_ID.desktop.in" \
@@ -68,13 +71,19 @@ sed 's|@EXECUTABLE@|/usr/bin/digital-ham-radio-logbook|g' \
 cp -- "$ROOT_DIR/assets/$APP_ID.svg" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/"
 cp -- "$ROOT_DIR/assets/$APP_ID.appdata.xml" "$DEB_ROOT/usr/share/metainfo/"
 cp -- "$ROOT_DIR/LICENSE" "$DEB_ROOT/usr/share/doc/$PACKAGE/copyright"
+# Real shared-library dependencies (with glibc floor) from the binary
+# itself, instead of a hand-written list that under-declares (finding 22).
+mkdir -p -- "$WORK/shlibdeps/debian"
+: >"$WORK/shlibdeps/debian/control"
+DEPENDS=$(cd "$WORK/shlibdeps" && dpkg-shlibdeps -O --ignore-missing-info "$DEB_ROOT/usr/bin/$PACKAGE" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
+[ -n "$DEPENDS" ] || { printf 'dpkg-shlibdeps produced no Depends for %s\n' "$BINARY" >&2; exit 1; }
 cat >"$DEB_ROOT/DEBIAN/control" <<EOF
 Package: $PACKAGE
 Version: $DEB_VERSION
 Section: hamradio
 Priority: optional
 Architecture: $DEB_ARCH
-Depends: libc6, libfontconfig1, libfreetype6
+Depends: $DEPENDS
 Maintainer: Marcelo Trindade <marcelositr@users.noreply.github.com>
 Homepage: https://github.com/marcelositr/DigitalHamRadioLogbook
 Description: Local and offline digital amateur radio logbook
@@ -84,6 +93,9 @@ EOF
 find "$DEB_ROOT" -type d -exec chmod 755 {} +
 find "$DEB_ROOT" -type f -exec chmod 644 {} +
 chmod 755 "$DEB_ROOT/usr/bin/$PACKAGE"
+# Normalize timestamps so deb/AppImage metadata is reproducible given the
+# same binary and SOURCE_DATE_EPOCH (dpkg-deb also honors the variable).
+find "$DEB_ROOT" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 # GitHub release assets sanitize '~' in filenames. Keep Debian's '~rc' inside
 # package metadata, but use a stable '.rc' asset filename whose checksum remains valid.
 DEB_FILE=$OUTPUT_DIR/${PACKAGE}_${DEB_FILE_VERSION}_${DEB_ARCH}.deb
@@ -105,6 +117,7 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec "$HERE/usr/bin/digital-ham-radio-logbook" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun" "$APPDIR/usr/bin/$PACKAGE"
+find "$APPDIR" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 APPIMAGE_FILE=$OUTPUT_DIR/${PACKAGE}-${VERSION}-${APPIMAGE_ARCH}.AppImage
 ARCH=$APPIMAGE_ARCH "$APPIMAGETOOL" "$APPDIR" "$APPIMAGE_FILE"
 chmod 755 "$APPIMAGE_FILE"

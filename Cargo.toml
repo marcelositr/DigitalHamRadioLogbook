@@ -1,6 +1,6 @@
 [package]
 name = "digital-ham-radio-logbook"
-version = "0.11.0-rc.2"
+version = "0.11.0-rc.3"
 edition = "2021"
 rust-version = "1.98"
 publish = false
@@ -22,3 +22,7 @@ webbrowser = "1.0"
 
 [build-dependencies]
 slint-build = "1.19"
+
+[profile.release]
+# Reproducible-ish release binary: no symbol table variance in artifacts.
+strip = "symbols"

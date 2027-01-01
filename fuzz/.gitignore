@@ -1,4 +1,4 @@
 target
-corpus
 artifacts
 coverage
+# corpus/ seeds are versioned on purpose (audit finding 21)
