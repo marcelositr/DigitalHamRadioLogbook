@@ -25,7 +25,7 @@ Campos obrigatórios para converter um registro em QSO:
 - `CALL`;
 - `QSO_DATE` (`YYYYMMDD`);
 - `TIME_ON` (`HHMM` ou `HHMMSS`);
-- `FREQ` em MHz com até seis casas;
+- `FREQ` em MHz com até seis casas, ou `BAND` válido quando `FREQ` está ausente;
 - `MODE`.
 
 Opcionais modelados:
@@ -68,7 +68,9 @@ Na importação, campos conhecidos do modo são consumidos como metadata. Campos
 - comprimentos são bytes UTF-8, não quantidade de caracteres;
 - tags e tipos são case-insensitive e normalizados para uppercase;
 - preâmbulo textual antes da primeira tag é tolerado;
-- entrada vazia/whitespace é documento sem registros;
+- importação aceita no máximo 64 MiB e 200 mil QSOs, somente arquivo regular; acima do teto o erro orienta dividir o arquivo antes da leitura completa;
+- UTF-8 é o formato canônico; Latin-1/Windows-1252 e UTF-16 detectados são transcodificados com aviso;
+- entrada vazia/whitespace é sinalizada como importação vazia;
 - entrada não vazia sem tag é erro;
 - nomes com caracteres estruturais/whitespace e tipos malformados são recusados;
 - registros estruturais quebrados retornam erro com byte offset;
@@ -86,49 +88,17 @@ O header original de um arquivo importado não é persistido por QSO; uma export
 
 ## Duplicidade
 
-A identidade exata de importação é:
-
-```text
-callsign + início UTC + frequência Hz + modo
-```
-
-Duplicados já existentes ou repetidos no mesmo arquivo são ignorados e contabilizados; não há merge ou sobrescrita. Inserção manual continua permitindo identidades iguais.
+A identidade de duplicado usa callsign base (sem sufixo portátil), modo canônico (aliases YSF/D-STAR contam como o mesmo modo), tolerância padrão de 60 segundos e 1 kHz. O preview lista o que difere e a importação faz merge não destrutivo: preenche somente campos vazios do registro existente e adiciona extras ainda ausentes, sem sobrescrever valores já presentes.
 
 ## Corpus
 
-Fixtures sintéticas e sem dados pessoais estão em `tests/fixtures/adif/`:
-
-- 22 válidas;
-- 8 inválidas;
-- QSO comum, DMR, FT8, múltiplos modos, Unicode, unknown/APP fields, tipos, caixa mista, whitespace, CRLF e estruturas truncadas.
-
-Elas representam padrões interoperáveis gerais, não alegam homologação formal de um software externo específico.
-
-## Fuzzing
-
-Requisitos de desenvolvimento:
-
-```sh
-cargo install cargo-fuzz --locked
-rustup toolchain install nightly --profile minimal
-```
-
-Execução usando as fixtures como seeds:
-
-```sh
-mkdir -p fuzz/corpus/adif_parser
-cargo +nightly fuzz run adif_parser fuzz/corpus/adif_parser \
-  tests/fixtures/adif/valid tests/fixtures/adif/invalid -- -max_total_time=60
-```
-
-O target aceita bytes arbitrários, envia somente UTF-8 válido ao parser e não acessa banco ou dados reais.
+Fixtures sintéticas e sem dados pessoais estão em `tests/fixtures/adif/`, incluindo Latin-1, UTF-16, nome de campo inválido e versão futura recusada.
 
 ## Limitações
 
-- o documento é carregado integralmente em memória;
+- o documento é carregado em memória dentro dos tetos de importação;
 - tipos explícitos de campos conhecidos são canonicalizados, não preservados;
 - ordem relativa entre unknown fields é preservada, mas sua posição entre campos conhecidos não;
-- `TIME_OFF` e `QSO_DATE_OFF` ainda são preservados como campos desconhecidos, não integrados às colunas de domínio; `SUBMODE=DSTAR` e `SUBMODE=C4FM` são reconhecidos nos respectivos mapeamentos;
 - ADIF é intercâmbio; backup SQLite continua sendo o mecanismo de recuperação integral recomendado.
 
 Extensões privadas estão especificadas em [`ADIF-EXTENSIONS.md`](ADIF-EXTENSIONS.md).

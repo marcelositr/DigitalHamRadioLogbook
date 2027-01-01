@@ -1,6 +1,8 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
+use super::validation::{normalize_notes, MAX_ROUTING_CHARS};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DStarMetadata {
     pub reflector: Option<String>,
@@ -35,7 +37,7 @@ impl DStarMetadata {
             urcall: optional_routing_value(input.urcall, DStarValidationError::InvalidUrcall)?,
             rpt1: optional_routing_value(input.rpt1, DStarValidationError::InvalidRpt1)?,
             rpt2: optional_routing_value(input.rpt2, DStarValidationError::InvalidRpt2)?,
-            notes: input.notes.trim().to_owned(),
+            notes: normalize_notes(&input.notes).ok_or(DStarValidationError::InvalidNotes)?,
         })
     }
 }
@@ -49,6 +51,9 @@ fn optional_routing_value(
     }
 
     let value = value.trim();
+    if value.chars().count() > MAX_ROUTING_CHARS {
+        return Err(error);
+    }
     Ok((!value.is_empty()).then(|| value.to_uppercase()))
 }
 
@@ -62,7 +67,9 @@ fn optional_module(value: String) -> Result<Option<String>, DStarValidationError
         return Ok(None);
     }
 
-    if value.len() != 1 || !value.as_bytes()[0].is_ascii_alphanumeric() {
+    // D-Star modules are letters (A/B/C/G...); a digit is a typo
+    // (audit finding 27).
+    if value.len() != 1 || !value.as_bytes()[0].is_ascii_alphabetic() {
         return Err(DStarValidationError::InvalidModule);
     }
 
@@ -77,6 +84,7 @@ pub enum DStarValidationError {
     InvalidUrcall,
     InvalidRpt1,
     InvalidRpt2,
+    InvalidNotes,
 }
 
 impl Display for DStarValidationError {
@@ -85,8 +93,9 @@ impl Display for DStarValidationError {
             Self::InvalidReflector => {
                 formatter.write_str("D-Star reflector must not contain control characters")
             }
-            Self::InvalidModule => formatter
-                .write_str("D-Star module must be empty or one ASCII alphanumeric character"),
+            Self::InvalidModule => {
+                formatter.write_str("D-Star module must be empty or one ASCII letter")
+            }
             Self::InvalidMycall => {
                 formatter.write_str("D-Star MYCALL must not contain control characters")
             }
@@ -98,6 +107,9 @@ impl Display for DStarValidationError {
             }
             Self::InvalidRpt2 => {
                 formatter.write_str("D-Star RPT2 must not contain control characters")
+            }
+            Self::InvalidNotes => {
+                formatter.write_str("D-Star notes are too long or contain control characters")
             }
         }
     }
@@ -157,7 +169,7 @@ mod tests {
     fn permits_open_reflector_and_routing_values() {
         let metadata = DStarMetadata::from_input(DStarMetadataInput {
             reflector: "experimental reflector 42".into(),
-            module: "7".into(),
+            module: "C".into(),
             mycall: "operator suffix".into(),
             urcall: "custom route".into(),
             rpt1: "local node a".into(),
@@ -170,14 +182,14 @@ mod tests {
             metadata.reflector.as_deref(),
             Some("EXPERIMENTAL REFLECTOR 42")
         );
-        assert_eq!(metadata.module.as_deref(), Some("7"));
+        assert_eq!(metadata.module.as_deref(), Some("C"));
         assert_eq!(metadata.mycall.as_deref(), Some("OPERATOR SUFFIX"));
         assert_eq!(metadata.urcall.as_deref(), Some("CUSTOM ROUTE"));
     }
 
     #[test]
     fn rejects_structurally_invalid_modules() {
-        for module in ["AB", "é", "-"] {
+        for module in ["AB", "é", "-", "7"] {
             let input = DStarMetadataInput {
                 module: module.into(),
                 ..Default::default()
@@ -221,6 +233,27 @@ mod tests {
         assert_eq!(
             DStarMetadata::from_input(module),
             Err(DStarValidationError::InvalidModule)
+        );
+    }
+
+    #[test]
+    fn caps_routing_values_and_notes() {
+        let reflector = DStarMetadataInput {
+            reflector: "R".repeat(65),
+            ..Default::default()
+        };
+        assert_eq!(
+            DStarMetadata::from_input(reflector),
+            Err(DStarValidationError::InvalidReflector)
+        );
+
+        let notes = DStarMetadataInput {
+            notes: "a".repeat(10_001),
+            ..Default::default()
+        };
+        assert_eq!(
+            DStarMetadata::from_input(notes),
+            Err(DStarValidationError::InvalidNotes)
         );
     }
 }

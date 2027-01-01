@@ -19,26 +19,32 @@ pub(crate) fn format_utc_datetime(timestamp: i64) -> Result<String, Box<dyn Erro
 }
 
 pub(crate) fn parse_mhz_to_hz(input: &str) -> Result<i64, Box<dyn Error>> {
+    // Audit finding 23: both parts must be ASCII digits. The previous
+    // parser accepted `14.-1` (13.99 MHz), `+14` and `14.` because the
+    // signed integer parser did the validation.
     let normalized = input.trim().replace(',', ".");
-    if normalized.starts_with('-') {
-        return Err("Frequency must be greater than zero".into());
-    }
-    let mut parts = normalized.split('.');
-    let whole = parts.next().ok_or("Frequency is required")?;
-    let fraction = parts.next().unwrap_or("");
-
-    if whole.is_empty() || parts.next().is_some() || fraction.len() > 6 {
+    let (whole, fraction) = match normalized.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (normalized.as_str(), None),
+    };
+    let digits_only =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits_only(whole)
+        || fraction.is_some_and(|fraction| !digits_only(fraction) || fraction.len() > 6)
+    {
         return Err("Enter a valid frequency in MHz".into());
     }
 
     let whole_hz = whole
-        .parse::<i64>()?
+        .parse::<i64>()
+        .map_err(|_| "Frequency is too large")?
         .checked_mul(1_000_000)
         .ok_or("Frequency is too large")?;
-    let fraction_hz = if fraction.is_empty() {
-        0
-    } else {
-        format!("{fraction:0<6}").parse::<i64>()?
+    let fraction_hz = match fraction {
+        None => 0,
+        Some(fraction) => format!("{fraction:0<6}")
+            .parse::<i64>()
+            .map_err(|_| "Enter a valid frequency in MHz")?,
     };
     let frequency_hz = whole_hz
         .checked_add(fraction_hz)
@@ -46,6 +52,9 @@ pub(crate) fn parse_mhz_to_hz(input: &str) -> Result<i64, Box<dyn Error>> {
 
     if frequency_hz <= 0 {
         return Err("Frequency must be greater than zero".into());
+    }
+    if frequency_hz > digital_ham_radio_logbook::domain::MAX_FREQUENCY_HZ {
+        return Err("Frequency is too large".into());
     }
     Ok(frequency_hz)
 }
@@ -103,6 +112,15 @@ mod tests {
         assert!(parse_mhz_to_hz("145.5.1").is_err());
         assert!(parse_mhz_to_hz("-0.5").is_err());
         assert!(parse_mhz_to_hz("-145.5").is_err());
+        // Finding 23: signed fraction/whole and a trailing separator used
+        // to parse as a different, valid-looking frequency.
+        for invalid in [
+            "14.-1", "14.+1", "+14", "14.", ".5", "14, ", "1 4.5", "14.5MHz",
+        ] {
+            assert!(parse_mhz_to_hz(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(parse_mhz_to_hz("7500000.000001").is_err());
+        assert_eq!(parse_mhz_to_hz("0.136").unwrap(), 136_000);
     }
 
     #[test]

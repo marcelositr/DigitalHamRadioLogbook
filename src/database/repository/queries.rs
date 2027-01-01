@@ -36,16 +36,16 @@ impl QsoRepository {
         let pattern = trimmed_pattern(Some(query));
         let total: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM qsos q
-             WHERE (?1 IS NULL OR q.callsign LIKE ?1 COLLATE NOCASE
-                    OR q.mode LIKE ?1 COLLATE NOCASE)",
+             WHERE (?1 IS NULL OR q.callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE
+                    OR q.mode LIKE ?1 ESCAPE '!' COLLATE NOCASE)",
             params![pattern],
             |row| row.get(0),
         )?;
         let (offset, limit, sql_offset, sql_limit) = normalize_page(offset, limit);
         let mut statement = self.connection.prepare(&format!(
             "{LIST_ITEM_SELECT}
-             WHERE (?1 IS NULL OR q.callsign LIKE ?1 COLLATE NOCASE
-                    OR q.mode LIKE ?1 COLLATE NOCASE)
+             WHERE (?1 IS NULL OR q.callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE
+                    OR q.mode LIKE ?1 ESCAPE '!' COLLATE NOCASE)
              ORDER BY q.datetime_start_utc DESC, q.id DESC
              LIMIT ?2 OFFSET ?3"
         ))?;
@@ -83,9 +83,9 @@ impl QsoRepository {
              JOIN digital_routes r ON r.qso_id = q.id
              WHERE (?1 IS NULL OR d.remote_dmr_id = ?1 OR d.local_dmr_id = ?1)
                AND (?2 IS NULL OR d.talkgroup = ?2)
-               AND (?3 IS NULL OR r.network LIKE ?3 COLLATE NOCASE)
-               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 COLLATE NOCASE)
-               AND (?5 IS NULL OR r.hotspot LIKE ?5 COLLATE NOCASE)
+               AND (?3 IS NULL OR r.network LIKE ?3 ESCAPE '!' COLLATE NOCASE)
+               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 ESCAPE '!' COLLATE NOCASE)
+               AND (?5 IS NULL OR r.hotspot LIKE ?5 ESCAPE '!' COLLATE NOCASE)
                AND (?6 IS NULL OR d.timeslot = ?6)",
             filter_params,
             |row| row.get(0),
@@ -96,9 +96,9 @@ impl QsoRepository {
              WHERE d.qso_id IS NOT NULL
                AND (?1 IS NULL OR d.remote_dmr_id = ?1 OR d.local_dmr_id = ?1)
                AND (?2 IS NULL OR d.talkgroup = ?2)
-               AND (?3 IS NULL OR r.network LIKE ?3 COLLATE NOCASE)
-               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 COLLATE NOCASE)
-               AND (?5 IS NULL OR r.hotspot LIKE ?5 COLLATE NOCASE)
+               AND (?3 IS NULL OR r.network LIKE ?3 ESCAPE '!' COLLATE NOCASE)
+               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 ESCAPE '!' COLLATE NOCASE)
+               AND (?5 IS NULL OR r.hotspot LIKE ?5 ESCAPE '!' COLLATE NOCASE)
                AND (?6 IS NULL OR d.timeslot = ?6)
              ORDER BY q.datetime_start_utc DESC, q.id DESC
              LIMIT ?7 OFFSET ?8"
@@ -138,8 +138,8 @@ impl QsoRepository {
         let total: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM qsos q
              JOIN ysf_metadata y ON y.qso_id = q.id
-             WHERE (?1 IS NULL OR y.room LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 COLLATE NOCASE)
+             WHERE (?1 IS NULL OR y.room LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 ESCAPE '!' COLLATE NOCASE)
                AND (?3 IS NULL OR y.tx_dg_id = ?3 OR y.rx_dg_id = ?3)",
             params![room, wires_x_node, dg_id],
             |row| row.get(0),
@@ -148,8 +148,8 @@ impl QsoRepository {
         let mut statement = self.connection.prepare(&format!(
             "{LIST_ITEM_SELECT}
              WHERE y.qso_id IS NOT NULL
-               AND (?1 IS NULL OR y.room LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 COLLATE NOCASE)
+               AND (?1 IS NULL OR y.room LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 ESCAPE '!' COLLATE NOCASE)
                AND (?3 IS NULL OR y.tx_dg_id = ?3 OR y.rx_dg_id = ?3)
              ORDER BY q.datetime_start_utc DESC, q.id DESC
              LIMIT ?4 OFFSET ?5"
@@ -180,9 +180,9 @@ impl QsoRepository {
         let total: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM qsos q
              JOIN dstar_metadata ds ON ds.qso_id = q.id
-             WHERE (?1 IS NULL OR ds.reflector LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR ds.module LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 COLLATE NOCASE)",
+             WHERE (?1 IS NULL OR ds.reflector LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR ds.module LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 ESCAPE '!' COLLATE NOCASE)",
             params![reflector, module, rpt1],
             |row| row.get(0),
         )?;
@@ -190,9 +190,9 @@ impl QsoRepository {
         let mut statement = self.connection.prepare(&format!(
             "{LIST_ITEM_SELECT}
              WHERE ds.qso_id IS NOT NULL
-               AND (?1 IS NULL OR ds.reflector LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR ds.module LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 COLLATE NOCASE)
+               AND (?1 IS NULL OR ds.reflector LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR ds.module LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 ESCAPE '!' COLLATE NOCASE)
              ORDER BY q.datetime_start_utc DESC, q.id DESC
              LIMIT ?4 OFFSET ?5"
         ))?;
@@ -222,9 +222,9 @@ impl QsoRepository {
         let total: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM qsos q
              JOIN ft8_metadata f ON f.qso_id = q.id
-             WHERE (?1 IS NULL OR q.callsign LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR q.grid_locator LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR q.band LIKE ?3 COLLATE NOCASE)
+             WHERE (?1 IS NULL OR q.callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR q.grid_locator LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR q.band LIKE ?3 ESCAPE '!' COLLATE NOCASE)
                AND (?4 IS NULL OR f.snr_received_db >= ?4)
                AND (?5 IS NULL OR f.snr_received_db <= ?5)
                AND (?6 IS NULL OR q.datetime_start_utc >= ?6)
@@ -244,9 +244,9 @@ impl QsoRepository {
         let mut statement = self.connection.prepare(&format!(
             "{LIST_ITEM_SELECT}
              WHERE f.qso_id IS NOT NULL
-               AND (?1 IS NULL OR q.callsign LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR q.grid_locator LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR q.band LIKE ?3 COLLATE NOCASE)
+               AND (?1 IS NULL OR q.callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR q.grid_locator LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR q.band LIKE ?3 ESCAPE '!' COLLATE NOCASE)
                AND (?4 IS NULL OR f.snr_received_db >= ?4)
                AND (?5 IS NULL OR f.snr_received_db <= ?5)
                AND (?6 IS NULL OR q.datetime_start_utc >= ?6)
@@ -288,8 +288,8 @@ impl QsoRepository {
                     q.created_at_utc, q.updated_at_utc
              FROM qsos q
              JOIN ysf_metadata y ON y.qso_id = q.id
-             WHERE (?1 IS NULL OR y.room LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 COLLATE NOCASE)
+             WHERE (?1 IS NULL OR y.room LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 ESCAPE '!' COLLATE NOCASE)
                AND (?3 IS NULL OR y.tx_dg_id = ?3 OR y.rx_dg_id = ?3)
              ORDER BY q.datetime_start_utc DESC, q.id DESC",
         )?;
@@ -311,9 +311,9 @@ impl QsoRepository {
                     q.created_at_utc, q.updated_at_utc
              FROM qsos q
              JOIN dstar_metadata ds ON ds.qso_id = q.id
-             WHERE (?1 IS NULL OR ds.reflector LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR ds.module LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 COLLATE NOCASE)
+             WHERE (?1 IS NULL OR ds.reflector LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR ds.module LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 ESCAPE '!' COLLATE NOCASE)
              ORDER BY q.datetime_start_utc DESC, q.id DESC",
         )?;
         let rows = statement.query_map(params![reflector, module, rpt1], map_qso)?;
@@ -331,9 +331,9 @@ impl QsoRepository {
                     q.created_at_utc, q.updated_at_utc
              FROM qsos q
              JOIN ft8_metadata f ON f.qso_id = q.id
-             WHERE (?1 IS NULL OR q.callsign LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR q.grid_locator LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR q.band LIKE ?3 COLLATE NOCASE)
+             WHERE (?1 IS NULL OR q.callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR q.grid_locator LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR q.band LIKE ?3 ESCAPE '!' COLLATE NOCASE)
                AND (?4 IS NULL OR f.snr_received_db >= ?4)
                AND (?5 IS NULL OR f.snr_received_db <= ?5)
                AND (?6 IS NULL OR q.datetime_start_utc >= ?6)
@@ -382,9 +382,9 @@ impl QsoRepository {
              JOIN digital_routes r ON r.qso_id = q.id
              WHERE (?1 IS NULL OR d.remote_dmr_id = ?1 OR d.local_dmr_id = ?1)
                AND (?2 IS NULL OR d.talkgroup = ?2)
-               AND (?3 IS NULL OR r.network LIKE ?3 COLLATE NOCASE)
-               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 COLLATE NOCASE)
-               AND (?5 IS NULL OR r.hotspot LIKE ?5 COLLATE NOCASE)
+               AND (?3 IS NULL OR r.network LIKE ?3 ESCAPE '!' COLLATE NOCASE)
+               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 ESCAPE '!' COLLATE NOCASE)
+               AND (?5 IS NULL OR r.hotspot LIKE ?5 ESCAPE '!' COLLATE NOCASE)
                AND (?6 IS NULL OR d.timeslot = ?6)
              ORDER BY q.datetime_start_utc DESC, q.id DESC",
         )?;
@@ -409,13 +409,13 @@ impl QsoRepository {
             return self.list();
         }
 
-        let pattern = format!("%{query}%");
+        let pattern = contains_pattern(query);
         let mut statement = self.connection.prepare(
             "SELECT id, callsign, datetime_start_utc, datetime_end_utc,
                     frequency_hz, band, mode, submode, rst_sent, rst_received,
                     grid_locator, name, qth, notes, created_at_utc, updated_at_utc
              FROM qsos
-             WHERE callsign LIKE ?1 COLLATE NOCASE OR mode LIKE ?1 COLLATE NOCASE
+             WHERE callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE OR mode LIKE ?1 ESCAPE '!' COLLATE NOCASE
              ORDER BY datetime_start_utc DESC, id DESC",
         )?;
         let rows = statement.query_map(params![pattern], map_qso)?;
@@ -445,16 +445,16 @@ pub(super) fn selection_sql(selection: &QsoSelection) -> SelectionSql {
         },
         QsoSelection::General(query) => SelectionSql {
             predicate:
-                "(?1 IS NULL OR q.callsign LIKE ?1 COLLATE NOCASE OR q.mode LIKE ?1 COLLATE NOCASE)",
+                "(?1 IS NULL OR q.callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE OR q.mode LIKE ?1 ESCAPE '!' COLLATE NOCASE)",
             parameters: vec![trimmed_pattern(Some(query)).map_or(Value::Null, Value::Text)],
         },
         QsoSelection::Dmr(filter) => SelectionSql {
             predicate: "d.qso_id IS NOT NULL
                AND (?1 IS NULL OR d.remote_dmr_id = ?1 OR d.local_dmr_id = ?1)
                AND (?2 IS NULL OR d.talkgroup = ?2)
-               AND (?3 IS NULL OR r.network LIKE ?3 COLLATE NOCASE)
-               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 COLLATE NOCASE)
-               AND (?5 IS NULL OR r.hotspot LIKE ?5 COLLATE NOCASE)
+               AND (?3 IS NULL OR r.network LIKE ?3 ESCAPE '!' COLLATE NOCASE)
+               AND (?4 IS NULL OR r.repeater_callsign LIKE ?4 ESCAPE '!' COLLATE NOCASE)
+               AND (?5 IS NULL OR r.hotspot LIKE ?5 ESCAPE '!' COLLATE NOCASE)
                AND (?6 IS NULL OR d.timeslot = ?6)",
             parameters: vec![
                 filter
@@ -479,9 +479,9 @@ pub(super) fn selection_sql(selection: &QsoSelection) -> SelectionSql {
         },
         QsoSelection::Ft8(filter) => SelectionSql {
             predicate: "f.qso_id IS NOT NULL
-               AND (?1 IS NULL OR q.callsign LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR q.grid_locator LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR q.band LIKE ?3 COLLATE NOCASE)
+               AND (?1 IS NULL OR q.callsign LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR q.grid_locator LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR q.band LIKE ?3 ESCAPE '!' COLLATE NOCASE)
                AND (?4 IS NULL OR f.snr_received_db >= ?4)
                AND (?5 IS NULL OR f.snr_received_db <= ?5)
                AND (?6 IS NULL OR q.datetime_start_utc >= ?6)
@@ -502,9 +502,9 @@ pub(super) fn selection_sql(selection: &QsoSelection) -> SelectionSql {
         },
         QsoSelection::Dstar(filter) => SelectionSql {
             predicate: "ds.qso_id IS NOT NULL
-               AND (?1 IS NULL OR ds.reflector LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR ds.module LIKE ?2 COLLATE NOCASE)
-               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 COLLATE NOCASE)",
+               AND (?1 IS NULL OR ds.reflector LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR ds.module LIKE ?2 ESCAPE '!' COLLATE NOCASE)
+               AND (?3 IS NULL OR ds.rpt1 LIKE ?3 ESCAPE '!' COLLATE NOCASE)",
             parameters: vec![
                 trimmed_pattern(filter.reflector.as_deref()).map_or(Value::Null, Value::Text),
                 trimmed_pattern(filter.module.as_deref()).map_or(Value::Null, Value::Text),
@@ -513,8 +513,8 @@ pub(super) fn selection_sql(selection: &QsoSelection) -> SelectionSql {
         },
         QsoSelection::Ysf(filter) => SelectionSql {
             predicate: "y.qso_id IS NOT NULL
-               AND (?1 IS NULL OR y.room LIKE ?1 COLLATE NOCASE)
-               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 COLLATE NOCASE)
+               AND (?1 IS NULL OR y.room LIKE ?1 ESCAPE '!' COLLATE NOCASE)
+               AND (?2 IS NULL OR y.wires_x_node LIKE ?2 ESCAPE '!' COLLATE NOCASE)
                AND (?3 IS NULL OR y.tx_dg_id = ?3 OR y.rx_dg_id = ?3)",
             parameters: vec![
                 trimmed_pattern(filter.room.as_deref()).map_or(Value::Null, Value::Text),
@@ -554,7 +554,11 @@ fn count_to_usize(count: i64) -> usize {
 }
 
 fn contains_pattern(value: &str) -> String {
-    format!("%{value}%")
+    let escaped = value
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    format!("%{escaped}%")
 }
 
 const LIST_ITEM_SELECT: &str = "

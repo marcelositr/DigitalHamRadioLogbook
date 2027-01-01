@@ -2,6 +2,10 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+use super::validation::{
+    normalize_callsign, normalize_notes, optional_free_text, MAX_METADATA_NAME_CHARS,
+};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum YsfAccessType {
     #[default]
@@ -66,51 +70,47 @@ impl YsfMetadata {
     /// uppercases only the repeater callsign/routing identifier.
     pub fn from_input(input: YsfMetadataInput) -> Result<Self, YsfValidationError> {
         let access_type = input.access_type.parse()?;
-        let repeater = optional_text(input.repeater, YsfValidationError::InvalidRepeater, true)?;
+        let mut repeater = optional_repeater(&input.repeater)?;
 
         if access_type == YsfAccessType::Repeater && repeater.is_none() {
             return Err(YsfValidationError::RepeaterRequired);
         }
+        // Finding 27: a repeater identifier retained under simplex/hotspot
+        // access is stale data; clear it instead of exporting both.
+        if access_type != YsfAccessType::Repeater {
+            repeater = None;
+        }
 
         Ok(Self {
-            room: optional_text(input.room, YsfValidationError::InvalidRoom, false)?,
+            room: optional_text(&input.room, YsfValidationError::InvalidRoom)?,
             wires_x_node: optional_text(
-                input.wires_x_node,
+                &input.wires_x_node,
                 YsfValidationError::InvalidWiresXNode,
-                false,
             )?,
             repeater,
-            network: optional_text(input.network, YsfValidationError::InvalidNetwork, false)?,
+            network: optional_text(&input.network, YsfValidationError::InvalidNetwork)?,
             access_type,
             tx_dg_id: optional_dg_id(&input.tx_dg_id, YsfValidationError::InvalidTxDgId)?,
             rx_dg_id: optional_dg_id(&input.rx_dg_id, YsfValidationError::InvalidRxDgId)?,
-            notes: required_text(input.notes, YsfValidationError::InvalidNotes)?,
+            notes: normalize_notes(&input.notes).ok_or(YsfValidationError::InvalidNotes)?,
         })
     }
 }
 
 fn optional_text(
-    value: String,
+    value: &str,
     error: YsfValidationError,
-    uppercase: bool,
 ) -> Result<Option<String>, YsfValidationError> {
-    let value = required_text(value, error)?;
-    if value.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(if uppercase {
-        value.to_uppercase()
-    } else {
-        value
-    }))
+    optional_free_text(value, MAX_METADATA_NAME_CHARS).map_err(|()| error)
 }
 
-fn required_text(value: String, error: YsfValidationError) -> Result<String, YsfValidationError> {
-    if value.chars().any(char::is_control) {
-        return Err(error);
+fn optional_repeater(value: &str) -> Result<Option<String>, YsfValidationError> {
+    if value.trim().is_empty() {
+        return Ok(None);
     }
-    Ok(value.trim().to_owned())
+    normalize_callsign(value)
+        .map(Some)
+        .ok_or(YsfValidationError::InvalidRepeater)
 }
 
 fn optional_dg_id(
@@ -153,16 +153,14 @@ impl Display for YsfValidationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidRoom => {
-                formatter.write_str("YSF room must not contain control characters")
+                formatter.write_str("YSF room is too long or contains control characters")
             }
             Self::InvalidWiresXNode => {
-                formatter.write_str("YSF Wires-X node must not contain control characters")
+                formatter.write_str("YSF Wires-X node is too long or contains control characters")
             }
-            Self::InvalidRepeater => {
-                formatter.write_str("YSF repeater must not contain control characters")
-            }
+            Self::InvalidRepeater => formatter.write_str("YSF repeater callsign is invalid"),
             Self::InvalidNetwork => {
-                formatter.write_str("YSF network must not contain control characters")
+                formatter.write_str("YSF network is too long or contains control characters")
             }
             Self::InvalidAccessType => {
                 formatter.write_str("YSF access type must be simplex, repeater or hotspot")
@@ -170,7 +168,7 @@ impl Display for YsfValidationError {
             Self::InvalidTxDgId => formatter.write_str("YSF TX DG-ID must be between 00 and 99"),
             Self::InvalidRxDgId => formatter.write_str("YSF RX DG-ID must be between 00 and 99"),
             Self::InvalidNotes => {
-                formatter.write_str("YSF notes must not contain control characters")
+                formatter.write_str("YSF notes are too long or contain control characters")
             }
             Self::RepeaterRequired => {
                 formatter.write_str("YSF repeater is required for repeater access")
@@ -314,5 +312,37 @@ mod tests {
             };
             assert_eq!(YsfMetadata::from_input(input), Err(expected));
         }
+    }
+
+    #[test]
+    fn clears_repeater_under_simplex_and_hotspot_and_caps_text() {
+        for access_type in ["simplex", "hotspot"] {
+            let metadata = YsfMetadata::from_input(YsfMetadataInput {
+                repeater: "PY2XYZ".into(),
+                access_type: access_type.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(metadata.repeater, None, "{access_type}");
+        }
+
+        let room = YsfMetadataInput {
+            room: "a".repeat(129),
+            ..Default::default()
+        };
+        assert_eq!(
+            YsfMetadata::from_input(room),
+            Err(YsfValidationError::InvalidRoom)
+        );
+
+        let repeater = YsfMetadataInput {
+            repeater: "<EOR>".into(),
+            access_type: "repeater".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            YsfMetadata::from_input(repeater),
+            Err(YsfValidationError::InvalidRepeater)
+        );
     }
 }

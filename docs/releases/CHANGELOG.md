@@ -12,6 +12,7 @@ Este projeto segue [Semantic Versioning](https://semver.org/). As release notes 
 - verificação de backup e health com fingerprint de schema: trigger, view, tabela ou coluna divergente reprova com o motivo nomeado, sem aceitar backup forjado como saudável;
 - snapshot rotativo automático (startup, pré-migração e pré-importação ADIF, retenção de 5) e restore assistido em Tools com verificação, snapshot do atual, validação de sidecars e restart;
 - backup publicável em FAT/exFAT sem sobrescrever, caminho sem interpretação URI e temporário imprevisível; `busy_timeout`, WAL e `synchronous=FULL` explícitos, instância única, diretório `0700`, banco desaparecido avisa em vez de abrir vazio e abertura read-only em mídia somente-leitura com schema atual.
+- auditoria profunda, Fase 4 (ADIF e domínio): importação limitada a 64 MiB/200 mil QSOs com arquivo regular obrigatório, Latin-1/UTF-16 transcodificados com aviso, validação canônica compartilhada, aliases YSF/D-STAR, `BAND` sem `FREQ`, `TX_PWR` decimal, submode/fim do QSO preservados, duplicado com tolerância de 60 s/1 kHz e merge que preenche campos vazios, edição preservando RX/TX do DMR e extras privados, busca sem curingas `%`/`_` e exportação sem sobrescrever nem abortar por um registro ruim.
 
 ## [0.11.0-rc.2] - 2026-08-29
 

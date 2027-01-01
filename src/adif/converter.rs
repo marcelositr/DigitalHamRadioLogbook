@@ -5,8 +5,9 @@ use std::fmt::{Display, Formatter};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::domain::{
-    CommonQsoFields, DStarMetadata, DStarMetadataInput, DmrMetadata, DmrMetadataInput, Ft8Metadata,
-    Ft8MetadataInput, ModeMetadata, NewQso, YsfAccessType, YsfMetadata, YsfMetadataInput,
+    band_frequency_range_hz, CommonQsoFields, DStarMetadata, DStarMetadataInput, DmrMetadata,
+    DmrMetadataInput, Ft8Metadata, Ft8MetadataInput, ModeMetadata, NewQso, YsfAccessType,
+    YsfMetadata, YsfMetadataInput,
 };
 
 use super::{AdifField, AdifRecord};
@@ -29,11 +30,28 @@ pub use crate::domain::ModeMetadata as ImportedModeMetadata;
 pub fn record_to_domain(record: &AdifRecord) -> Result<ImportedQso, AdifConversionError> {
     let callsign = required(record, "CALL")?;
     let adif_mode = required(record, "MODE")?;
-    let mode = canonical_domain_mode(record, adif_mode)?;
+    let (mode, submode) = canonical_domain_mode(record, adif_mode);
     let date = required(record, "QSO_DATE")?;
     let time = required(record, "TIME_ON")?;
-    let frequency_hz = parse_frequency_hz(required(record, "FREQ")?)?;
-    let datetime_start_utc = parse_datetime(date, time)?;
+    let band = value(record, "BAND");
+    // Finding 10: a record with BAND but no FREQ is common from other
+    // loggers. The band's lower edge stands in as the frequency; the
+    // band itself is preserved and validated against it below.
+    let frequency_hz = match (value(record, "FREQ"), band) {
+        (Some(freq), _) => parse_frequency_hz(freq)?,
+        (None, Some(band)) => band_frequency_range_hz(band)
+            .map(|(lower_hz, _)| lower_hz)
+            .ok_or_else(|| {
+                AdifConversionError::new(format!("BAND {band} is not a valid ADIF band"))
+            })?,
+        (None, None) => {
+            return Err(AdifConversionError::new(
+                "missing ADIF field FREQ (or BAND)",
+            ))
+        }
+    };
+    let datetime_start_utc = parse_datetime(date, time, "QSO_DATE", "TIME_ON")?;
+    let datetime_end_utc = parse_datetime_end(record, date, time, datetime_start_utc)?;
     let notes = aliased_value(record, "COMMENT", "NOTES")?
         .unwrap_or_default()
         .to_owned();
@@ -41,7 +59,7 @@ pub fn record_to_domain(record: &AdifRecord) -> Result<ImportedQso, AdifConversi
     let qso = NewQso::new(callsign, datetime_start_utc, frequency_hz, mode)
         .map_err(|error| AdifConversionError::new(error.to_string()))?
         .with_common_fields(CommonQsoFields {
-            band_override: value(record, "BAND").unwrap_or_default().to_owned(),
+            band_override: band.unwrap_or_default().to_owned(),
             rst_sent: value(record, "RST_SENT").unwrap_or_default().to_owned(),
             rst_received: value(record, "RST_RCVD").unwrap_or_default().to_owned(),
             grid_locator: value(record, "GRIDSQUARE").unwrap_or_default().to_owned(),
@@ -49,6 +67,10 @@ pub fn record_to_domain(record: &AdifRecord) -> Result<ImportedQso, AdifConversi
             qth: value(record, "QTH").unwrap_or_default().to_owned(),
             notes,
         })
+        .map_err(|error| AdifConversionError::new(error.to_string()))?
+        .with_submode(submode.as_deref().unwrap_or_default())
+        .map_err(|error| AdifConversionError::new(error.to_string()))?
+        .with_datetime_end(datetime_end_utc)
         .map_err(|error| AdifConversionError::new(error.to_string()))?;
 
     let mode_metadata = match qso.mode.as_str() {
@@ -90,23 +112,35 @@ pub fn domain_to_record(imported: &ImportedQso) -> Result<AdifRecord, AdifConver
         field("CALL", &imported.qso.callsign),
         field("QSO_DATE", &datetime.format("%Y%m%d").to_string()),
         field("TIME_ON", &datetime.format("%H%M%S").to_string()),
-        field("FREQ", &format_frequency_mhz(imported.qso.frequency_hz)),
-        field(
-            "MODE",
-            if matches!(
-                imported.mode_metadata,
-                ImportedModeMetadata::Dstar(_) | ImportedModeMetadata::Ysf(_)
-            ) {
-                "DIGITALVOICE"
-            } else {
-                &imported.qso.mode
-            },
-        ),
     ];
+    // Finding 10: the QSO end and a generic submode live in real columns
+    // now, so they are exported instead of being dropped.
+    if let Some(datetime_end_utc) = imported.qso.datetime_end_utc {
+        let end = chrono::DateTime::from_timestamp(datetime_end_utc, 0)
+            .ok_or_else(|| AdifConversionError::new("QSO end timestamp is out of range"))?;
+        fields.push(field("QSO_DATE_OFF", &end.format("%Y%m%d").to_string()));
+        fields.push(field("TIME_OFF", &end.format("%H%M%S").to_string()));
+    }
+    fields.push(field(
+        "FREQ",
+        &format_frequency_mhz(imported.qso.frequency_hz),
+    ));
+    fields.push(field(
+        "MODE",
+        if matches!(
+            imported.mode_metadata,
+            ImportedModeMetadata::Dstar(_) | ImportedModeMetadata::Ysf(_)
+        ) {
+            "DIGITALVOICE"
+        } else {
+            &imported.qso.mode
+        },
+    ));
     match &imported.mode_metadata {
         ImportedModeMetadata::Dstar(_) => fields.push(field("SUBMODE", "DSTAR")),
         ImportedModeMetadata::Ysf(_) => fields.push(field("SUBMODE", "C4FM")),
-        _ => {}
+        // Generic/specialized modes export their stored submode as-is.
+        _ => push_optional(&mut fields, "SUBMODE", imported.qso.submode.as_deref()),
     }
     push_optional(&mut fields, "BAND", imported.qso.band.as_deref());
     push_optional(&mut fields, "RST_SENT", imported.qso.rst_sent.as_deref());
@@ -325,8 +359,11 @@ fn known_fields(mode: &str) -> HashSet<&'static str> {
     let mut fields: HashSet<_> = [
         "CALL",
         "MODE",
+        "SUBMODE",
         "QSO_DATE",
         "TIME_ON",
+        "QSO_DATE_OFF",
+        "TIME_OFF",
         "FREQ",
         "BAND",
         "RST_SENT",
@@ -341,7 +378,6 @@ fn known_fields(mode: &str) -> HashSet<&'static str> {
     .collect();
     if mode == "DSTAR" {
         fields.extend([
-            "SUBMODE",
             "PROP_MODE",
             "STATION_CALLSIGN",
             "APP_DHRL_DSTAR_REFLECTOR",
@@ -354,7 +390,6 @@ fn known_fields(mode: &str) -> HashSet<&'static str> {
         ]);
     } else if mode == "C4FM" {
         fields.extend([
-            "SUBMODE",
             "PROP_MODE",
             "APP_DHRL_YSF_ROOM",
             "APP_DHRL_YSF_WIRES_X_NODE",
@@ -398,22 +433,36 @@ fn known_fields(mode: &str) -> HashSet<&'static str> {
     fields
 }
 
-fn canonical_domain_mode<'a>(
-    record: &AdifRecord,
-    mode: &'a str,
-) -> Result<&'a str, AdifConversionError> {
-    if mode.eq_ignore_ascii_case("DSTAR")
-        || (mode.eq_ignore_ascii_case("DIGITALVOICE")
-            && value(record, "SUBMODE").is_some_and(|value| value.eq_ignore_ascii_case("DSTAR")))
-    {
-        Ok("DSTAR")
-    } else if mode.eq_ignore_ascii_case("C4FM")
-        || (mode.eq_ignore_ascii_case("DIGITALVOICE")
-            && value(record, "SUBMODE").is_some_and(|value| value.eq_ignore_ascii_case("C4FM")))
-    {
-        Ok("C4FM")
-    } else {
-        Ok(mode)
+/// Maps an ADIF `MODE`/`SUBMODE` pair to the domain mode plus the submode
+/// worth storing. Aliases other loggers write (`MODE:YSF`, `MODE:D-STAR`,
+/// finding 10) canonicalize to the same specialized modes the editor
+/// produces, so their metadata lands in the real tables instead of
+/// `APP_DHRL_*` extras. A submode that merely restates the canonical mode
+/// is consumed; any other submode is preserved for storage/export.
+fn canonical_domain_mode(record: &AdifRecord, mode: &str) -> (String, Option<String>) {
+    let mode = mode.trim().to_ascii_uppercase();
+    let submode = value(record, "SUBMODE").map(|value| value.trim().to_ascii_uppercase());
+    let submode_ref = submode.as_deref();
+
+    let canonical = match (mode.as_str(), submode_ref) {
+        ("YSF" | "C4FM" | "SYSTEM FUSION", _) => Some("C4FM"),
+        ("D-STAR" | "DSTAR", _) => Some("DSTAR"),
+        ("DIGITALVOICE", Some("YSF" | "C4FM")) => Some("C4FM"),
+        ("DIGITALVOICE", Some("D-STAR" | "DSTAR")) => Some("DSTAR"),
+        _ => None,
+    };
+    match canonical {
+        Some(canonical) => {
+            let restates_mode = matches!(
+                submode_ref,
+                None | Some("YSF" | "C4FM" | "D-STAR" | "DSTAR")
+            );
+            (
+                canonical.to_owned(),
+                if restates_mode { None } else { submode },
+            )
+        }
+        None => (mode, submode),
     }
 }
 
@@ -486,41 +535,97 @@ fn optional_decimal_hz(
     Ok(Some(frequency))
 }
 
-fn parse_datetime(date: &str, time: &str) -> Result<i64, AdifConversionError> {
+fn parse_datetime(
+    date: &str,
+    time: &str,
+    date_field: &str,
+    time_field: &str,
+) -> Result<i64, AdifConversionError> {
+    let digits_only = |value: &str| value.bytes().all(|byte| byte.is_ascii_digit());
+    if date.len() != 8 || !digits_only(date) {
+        return Err(AdifConversionError::new(format!(
+            "{date_field} must use YYYYMMDD"
+        )));
+    }
     let date = NaiveDate::parse_from_str(date, "%Y%m%d")
-        .map_err(|_| AdifConversionError::new("QSO_DATE must use YYYYMMDD"))?;
+        .map_err(|_| AdifConversionError::new(format!("{date_field} must use YYYYMMDD")))?;
     let format = match time.len() {
         4 => "%H%M",
         6 => "%H%M%S",
-        _ => return Err(AdifConversionError::new("TIME_ON must use HHMM or HHMMSS")),
+        _ => {
+            return Err(AdifConversionError::new(format!(
+                "{time_field} must use HHMM or HHMMSS"
+            )))
+        }
     };
+    if !digits_only(time) {
+        return Err(AdifConversionError::new(format!("{time_field} is invalid")));
+    }
     let time = NaiveTime::parse_from_str(time, format)
-        .map_err(|_| AdifConversionError::new("TIME_ON is invalid"))?;
+        .map_err(|_| AdifConversionError::new(format!("{time_field} is invalid")))?;
     Ok(NaiveDateTime::new(date, time).and_utc().timestamp())
 }
 
+/// Resolves `QSO_DATE_OFF`/`TIME_OFF` (finding 10). With only `TIME_OFF`,
+/// an end earlier than the start means the QSO crossed midnight; with
+/// only `QSO_DATE_OFF`, the start clock time is reused.
+fn parse_datetime_end(
+    record: &AdifRecord,
+    start_date: &str,
+    start_time: &str,
+    datetime_start_utc: i64,
+) -> Result<Option<i64>, AdifConversionError> {
+    match (value(record, "QSO_DATE_OFF"), value(record, "TIME_OFF")) {
+        (None, None) => Ok(None),
+        (Some(date_off), Some(time_off)) => Ok(Some(parse_datetime(
+            date_off,
+            time_off,
+            "QSO_DATE_OFF",
+            "TIME_OFF",
+        )?)),
+        (Some(date_off), None) => Ok(Some(parse_datetime(
+            date_off,
+            start_time,
+            "QSO_DATE_OFF",
+            "TIME_ON",
+        )?)),
+        (None, Some(time_off)) => {
+            let mut end = parse_datetime(start_date, time_off, "QSO_DATE", "TIME_OFF")?;
+            if end < datetime_start_utc {
+                end += 24 * 60 * 60;
+            }
+            Ok(Some(end))
+        }
+    }
+}
+
 fn parse_frequency_hz(value: &str) -> Result<i64, AdifConversionError> {
-    let mut parts = value.trim().split('.');
-    let whole = parts
-        .next()
-        .ok_or_else(|| AdifConversionError::new("FREQ is required"))?;
-    let fraction = parts.next().unwrap_or("");
-    if whole.is_empty() || parts.next().is_some() || fraction.len() > 6 {
+    // Finding 23: ASCII digits on both sides of the decimal point.
+    // `14.-1`, `+14` and `14.` used to parse as valid frequencies.
+    let value = value.trim();
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (value, None),
+    };
+    let digits_only =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits_only(whole)
+        || fraction.is_some_and(|fraction| !digits_only(fraction) || fraction.len() > 6)
+    {
         return Err(AdifConversionError::new(
             "FREQ must be MHz with up to 6 decimals",
         ));
     }
     let whole_hz = whole
         .parse::<i64>()
-        .map_err(|_| AdifConversionError::new("FREQ is invalid"))?
+        .map_err(|_| AdifConversionError::new("FREQ is too large"))?
         .checked_mul(1_000_000)
         .ok_or_else(|| AdifConversionError::new("FREQ is too large"))?;
-    let fraction_hz = if fraction.is_empty() {
-        0
-    } else {
-        format!("{fraction:0<6}")
+    let fraction_hz = match fraction {
+        None => 0,
+        Some(fraction) => format!("{fraction:0<6}")
             .parse::<i64>()
-            .map_err(|_| AdifConversionError::new("FREQ is invalid"))?
+            .map_err(|_| AdifConversionError::new("FREQ is invalid"))?,
     };
     whole_hz
         .checked_add(fraction_hz)
@@ -867,6 +972,122 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn canonicalizes_ysf_and_dstar_mode_aliases_on_import() {
+        // Finding 10: MODE:YSF / MODE:D-STAR from other loggers must land
+        // in the specialized metadata, not generic + APP_DHRL_* extras.
+        let ysf = parse(
+            "<CALL:6>PY2YSF<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:7>145.562             <MODE:3>YSF<APP_DHRL_YSF_ROOM:4>room<EOR>",
+        )
+        .unwrap();
+        let imported = record_to_domain(&ysf.records[0]).unwrap();
+        assert_eq!(imported.qso.mode, "C4FM");
+        assert!(matches!(
+            imported.mode_metadata,
+            ImportedModeMetadata::Ysf(_)
+        ));
+        assert!(imported.extra_fields.is_empty());
+
+        let dstar = parse(
+            "<CALL:6>PY2DST<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:7>145.670             <MODE:6>D-STAR<APP_DHRL_DSTAR_REFLECTOR:6>REF001<EOR>",
+        )
+        .unwrap();
+        let imported = record_to_domain(&dstar.records[0]).unwrap();
+        assert_eq!(imported.qso.mode, "DSTAR");
+        assert!(matches!(
+            imported.mode_metadata,
+            ImportedModeMetadata::Dstar(_)
+        ));
+        assert!(imported.extra_fields.is_empty());
+    }
+
+    #[test]
+    fn accepts_band_without_freq_and_validates_band_against_freq() {
+        let band_only = parse(
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<BAND:3>20m             <MODE:3>SSB<EOR>",
+        )
+        .unwrap();
+        let imported = record_to_domain(&band_only.records[0]).unwrap();
+        assert_eq!(imported.qso.frequency_hz, 14_000_000);
+        assert_eq!(imported.qso.band.as_deref(), Some("20m"));
+
+        // Unknown band, and a band contradicting FREQ, both reject.
+        for input in [
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<BAND:6>banana<MODE:3>SSB<EOR>",
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<BAND:3>40m<MODE:3>FT8<EOR>",
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<MODE:3>SSB<EOR>",
+        ] {
+            let document = parse(input).unwrap();
+            assert!(record_to_domain(&document.records[0]).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn accepts_decimal_tx_pwr() {
+        let document = parse(
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074             <MODE:3>FT8<TX_PWR:4>25.5<EOR>",
+        )
+        .unwrap();
+        let imported = record_to_domain(&document.records[0]).unwrap();
+        let ImportedModeMetadata::Ft8(metadata) = imported.mode_metadata else {
+            panic!("expected FT8 metadata");
+        };
+        assert_eq!(metadata.power_watts, Some(26));
+    }
+
+    #[test]
+    fn round_trips_generic_submode_and_qso_end() {
+        let document = parse(
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320             <QSO_DATE_OFF:8>20231114<TIME_OFF:6>223000<FREQ:6>14.200             <MODE:3>SSB<SUBMODE:3>USB<EOR>",
+        )
+        .unwrap();
+        let imported = record_to_domain(&document.records[0]).unwrap();
+        assert_eq!(imported.qso.submode.as_deref(), Some("USB"));
+        assert_eq!(
+            imported.qso.datetime_end_utc,
+            Some(imported.qso.datetime_start_utc + 1000)
+        );
+        assert!(imported.extra_fields.is_empty());
+
+        let exported = domain_to_record(&imported).unwrap();
+        assert_eq!(exported.get("SUBMODE"), Some("USB"));
+        assert_eq!(exported.get("QSO_DATE_OFF"), Some("20231114"));
+        assert_eq!(exported.get("TIME_OFF"), Some("223000"));
+        assert_eq!(record_to_domain(&exported).unwrap(), imported);
+    }
+
+    #[test]
+    fn time_off_without_date_crosses_midnight() {
+        let document = parse(
+            "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>235500<FREQ:6>14.200             <MODE:3>SSB<TIME_OFF:6>000500<EOR>",
+        )
+        .unwrap();
+        let imported = record_to_domain(&document.records[0]).unwrap();
+        assert_eq!(
+            imported.qso.datetime_end_utc,
+            Some(imported.qso.datetime_start_utc + 600)
+        );
+    }
+
+    #[test]
+    fn rejects_signed_frequency_and_absurd_dates() {
+        for freq in ["14.-1", "+14", "14.", ".074", "-14.074"] {
+            let input = format!(
+                "<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320                 <FREQ:{}>{freq}<MODE:3>FT8<EOR>",
+                freq.len()
+            );
+            let document = parse(&input).unwrap();
+            assert!(record_to_domain(&document.records[0]).is_err(), "{freq}");
+        }
+        for date in ["00010101", "18991231", "99991231"] {
+            let input = format!(
+                "<CALL:6>PY2ABC<QSO_DATE:8>{date}<TIME_ON:6>221320                 <FREQ:6>14.074<MODE:3>FT8<EOR>"
+            );
+            let document = parse(&input).unwrap();
+            assert!(record_to_domain(&document.records[0]).is_err(), "{date}");
+        }
     }
 
     #[test]
