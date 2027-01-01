@@ -131,7 +131,7 @@ Current pins introduced with this architecture:
 
 Security additionally pins:
 
-- `cargo-audit` `0.22.2` installed with `--locked`.
+- `cargo-audit` `0.22.2` installed with `--locked` (bump reviewed monthly with the Dependabot cadence).
 
 The release-candidate workflow also pins and hashes:
 
@@ -154,7 +154,7 @@ Repository governance should protect `main` with a ruleset that:
   - `Documentation integrity`;
 - optionally requires the branch to be up to date before merge.
 
-The automated security workflow is intentionally not a universal required PR check because it only runs on dependency-sensitive changes and on schedule.
+The security workflow runs on dependency-sensitive paths (root and `fuzz/` locks) and weekly; its gate (`scripts/audit-gate.py`) fails on vulnerabilities, unsound advisories and yanked packages, and reports unmaintained advisories without hiding them. Add `RustSec advisory audit` to the required checks: it now triggers on every lock change. A scheduled fuzz job (pinned nightly, versioned seed corpus from the ADIF fixtures) and a weekly stress job run outside PR CI.
 
 ## Release discipline
 

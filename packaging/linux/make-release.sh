@@ -65,6 +65,9 @@ mkdir -p -- "$OUTPUT_DIR"
 }
 
 cd "$ROOT_DIR"
+# Keep build-machine paths out of the release binary (finding 22).
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$ROOT_DIR=. --remap-path-prefix=$HOME/.cargo=/cargo"
+export RUSTFLAGS
 cargo build --locked --release
 BINARY=$ROOT_DIR/target/release/$PACKAGE
 [ -x "$BINARY" ] || { printf 'Release binary not found: %s\n' "$BINARY" >&2; exit 1; }

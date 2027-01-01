@@ -9,7 +9,7 @@ This document distinguishes tested environments from support intent. “Tested�
 | GNU/Linux x86-64 | Primary | User-local tarball, Debian `amd64` package and x86-64 AppImage |
 | Ubuntu 24.04 build environment | Tested | GitHub Actions quality and migration jobs; Debian package is intended for Debian/Ubuntu |
 | Debian-family local host | Tested | Build, package, install, startup, upgrade, restore and uninstall drills |
-| X11 / i3 at `1050×680` | Tested | Repeated visual and keyboard QA through v0.9.0 |
+| X11 / i3 at `1050×680` | Tested | Visual/keyboard QA through v0.9.0; v0.11 UI rebuilt since — full matrix re-run pending for stable |
 | Wayland | Best effort | Native dependencies are installed in CI, but no formal visual/runtime QA recorded |
 | Fedora | Not yet tested | Do not claim official support |
 | openSUSE | Not yet tested | Do not claim official support |

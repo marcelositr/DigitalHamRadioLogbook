@@ -5,7 +5,7 @@ This is a living, factual record. It does not declare the project ready for `1.0
 ## Current baseline
 
 - source baseline before RC2 preparation: `c3ffd3dd49d2dc18ef3b7cf227e77217b47cc7c4` on `main`;
-- release preparation: `0.11.0-rc.2` on short-lived branch `release/v0.11.0-rc2` through PR #13;
+- release preparation: `0.11.0-rc.3` closing the 42-finding deep audit (6 phases); stable 0.11.0 waits for real use of RC3 without surprises and closure of the recorded reservations;
 - current preserved public release: `v0.11.0-RC1`, explicitly marked **Pre-release**;
 - SQLite schema: 7, with migrations 1–7 retained and historical schemas 0–7 covered by CI;
 - supported mode metadata: Generic, DMR, FT8, D-STAR and YSF/C4FM;

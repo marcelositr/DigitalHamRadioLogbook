@@ -1,3 +1,8 @@
+//! Structural guards over the .slint sources. These are NOT UI coverage:
+//! they pass if the string exists in a comment and cannot catch visual
+//! regressions (audit finding 40). Real UI evidence is the manual visual
+//! QA matrix; do not count these tests as behavioral coverage.
+
 const BUILD: &str = include_str!("../build.rs");
 const ENTRY: &str = include_str!("../ui/app.slint");
 const MAIN: &str = include_str!("../ui/main.slint");
