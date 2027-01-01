@@ -589,8 +589,10 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
          SET callsign = ?1, datetime_start_utc = ?2, frequency_hz = ?3,
              band = ?4, mode = ?5, rst_sent = ?6, rst_received = ?7,
              grid_locator = ?8, name = ?9, qth = ?10, notes = ?11,
-             updated_at_utc = ?12
-         WHERE id = ?13",
+             datetime_end_utc = COALESCE(?12, datetime_end_utc),
+             submode = COALESCE(?13, submode),
+             updated_at_utc = ?14
+         WHERE id = ?15",
         params![
             qso.callsign,
             qso.datetime_start_utc,
@@ -603,6 +605,8 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
             qso.name,
             qso.qth,
             qso.notes,
+            qso.datetime_end_utc,
+            qso.submode,
             now_utc,
             id
         ],
@@ -613,16 +617,18 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
 fn insert_qso(connection: &Connection, qso: &NewQso, now_utc: i64) -> Result<i64> {
     connection.execute(
         "INSERT INTO qsos (
-            callsign, datetime_start_utc, frequency_hz, band, mode,
-            rst_sent, rst_received, grid_locator, name, qth, notes,
+            callsign, datetime_start_utc, datetime_end_utc, frequency_hz, band, mode,
+            submode, rst_sent, rst_received, grid_locator, name, qth, notes,
             created_at_utc, updated_at_utc
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
         params![
             qso.callsign,
             qso.datetime_start_utc,
+            qso.datetime_end_utc,
             qso.frequency_hz,
             qso.band,
             qso.mode,
+            qso.submode,
             qso.rst_sent,
             qso.rst_received,
             qso.grid_locator,
