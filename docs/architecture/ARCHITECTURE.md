@@ -2,7 +2,9 @@
 
 ## Visão geral
 
-O aplicativo permanece desktop, local e síncrono. Slint apresenta a interface, os módulos de domínio validam dados e `QsoRepository` encapsula SQLite/rusqlite. Não há servidor, ORM, pool de conexões ou runtime assíncrono.
+O aplicativo permanece desktop e local. Slint apresenta a interface, os módulos de domínio validam dados e `QsoRepository` encapsula SQLite/rusqlite. Não há servidor, ORM, pool de conexões ou runtime assíncrono.
+
+As operações pesadas de Tools — preview/importação/exportação ADIF, backup, health, verificação e restore — rodam fora da thread da UI, numa worker thread single-flight (`src/app/worker.rs`, desde a Fase 5 da auditoria): uma operação por vez, com conexão própria ao banco, estado busy na interface, cancelamento cooperativo (só antes do ponto de não-retorno; resultado já commitado é sempre reportado) e token de geração, de modo que clique repetido é recusado em vez de enfileirado ou executado duas vezes. Busca, paginação e salvamento do editor seguem síncronos na thread da UI, por serem consultas locais indexadas.
 
 ## Persistência
 

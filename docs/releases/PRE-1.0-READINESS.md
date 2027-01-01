@@ -4,7 +4,7 @@ This is a living, factual record. It does not declare the project ready for `1.0
 
 ## Current baseline
 
-- source baseline before RC2 preparation: `c3ffd3dd49d2dc18ef3b7cf227e77217b47cc7c4` on `main`;
+- source baseline: `main` at the RC3 merge (`ce66895`), closing the 42-finding deep audit; the pre-RC2 baseline was `c3ffd3dd49d2dc18ef3b7cf227e77217b47cc7c4`;
 - release preparation: `0.11.0-rc.3` closing the 42-finding deep audit (6 phases); stable 0.11.0 waits for real use of RC3 without surprises and closure of the recorded reservations;
 - current preserved public release: `v0.11.0-RC1`, explicitly marked **Pre-release**;
 - SQLite schema: 7, with migrations 1–7 retained and historical schemas 0–7 covered by CI;
@@ -15,11 +15,11 @@ This is a living, factual record. It does not declare the project ready for `1.0
 - known Critical or High integrity defects: none currently identified;
 - most recent RustSec review: 0 known vulnerabilities; informational maintenance advisories are tracked separately.
 
-## v0.11 RC2 evidence
+## v0.11 RC2 evidence (historical, superseded by RC3)
 
 The post-RC1 state adds no feature or data-contract change. It contains repository/release hardening plus the Logbook layout correction at the documented `1050×680` reference size.
 
-The maintainer ran the corrected real application locally after commit `c3ffd3dd49d2dc18ef3b7cf227e77217b47cc7c4` and reported the local test as approved. This is sufficient to promote the corrected source state to a second release candidate, while the exact packaged RC2 artifact still requires generation and validation before publication.
+The maintainer ran the corrected real application locally after commit `c3ffd3dd49d2dc18ef3b7cf227e77217b47cc7c4` and reported the local test as approved. This is sufficient to promote the corrected source state to a second release candidate, while the exact packaged RC2 artifact still required generation and validation before publication at the time.
 
 RC2 preparation must not move or rewrite the existing RC1 tag. No SQLite migration, schema change, ADIF contract change, runtime dependency change or feature is part of the promotion.
 
@@ -117,14 +117,14 @@ Automatic downgrade is not supported. A database opened by an application with a
 - Release engineering can produce tarball, Debian package and AppImage from one exact release binary.
 - Sidecar and aggregate SHA-256 checksums are produced and verified.
 - Packaging checks install/reinstall/startup and idempotent uninstall in isolated HOME/XDG environments.
-- Published RC1 assets remain preserved and are not rewritten by RC2 preparation.
+- Published RC1/RC2 assets remain preserved and are not rewritten by RC3 preparation.
 
-### RC2 still required
+### RC3 still required
 
-- generate the exact `0.11.0-rc.2` Actions artifact from the approved merged commit;
+- generate the exact `0.11.0-rc.3` Actions artifact from the approved merged commit;
 - verify checksums, archive contents, binary identity and native dependencies;
 - exercise installation/startup and the documented package checks using that exact artifact;
-- only after approval create the immutable annotated `v0.11.0-RC2` tag and GitHub **Pre-release** without rebuilding.
+- only after approval create the immutable annotated `v0.11.0-RC3` tag and GitHub **Pre-release** without rebuilding.
 
 ### Not yet proven broadly
 
@@ -141,7 +141,7 @@ Automatic downgrade is not supported. A database opened by an application with a
 ### Still required before stable v0.11.0
 
 - preserve explicit evidence for the full System/Light/Dark visual matrix described in `../quality/VISUAL-QA-v0.11.md`;
-- do not infer unchecked items solely from the RC2 promotion acceptance.
+- do not infer unchecked items solely from the RC promotion acceptance.
 
 ## Offline and privacy
 
@@ -156,8 +156,8 @@ Automatic downgrade is not supported. A database opened by an application with a
 
 ### Confirmed
 
-- RC2 preparation does not change runtime dependency versions.
-- `Cargo.lock` and `fuzz/Cargo.lock` are versioned and synchronized for the RC2 package version without unrelated dependency updates.
+- RC3 updates runtime dependencies as part of the audit corrections (rusqlite 0.44, rfd 0.18, Slint 1.19).
+- `Cargo.lock` and `fuzz/Cargo.lock` are versioned and synchronized for the RC3 package version.
 - The current RustSec workflow reports no known vulnerability blocking the candidate.
 
 ### Follow-up
@@ -166,9 +166,9 @@ Issue #10 tracks four informational `unmaintained` advisories in transitive depe
 
 ## Known issues and blockers
 
-### Current RC2 blockers
+### Current RC3 blockers
 
-Before publication, RC2 still requires successful final PR/main CI plus validation of the exact generated release-candidate artifact. No Critical/High data-integrity blocker is currently known.
+Before publication, RC3 still requires validation of the exact generated release-candidate artifact, plus real-world use without surprises before any stable promotion. No Critical/High data-integrity blocker is currently known.
 
 ### Future stable / `1.0.0` blockers
 
@@ -192,7 +192,7 @@ Do not record callsigns, QTH, notes or other personal QSO content here. For each
 - multiple naturally occurring logging sessions over the `0.x` line;
 - periodic verified backups and isolated restore drills using safe copies;
 - observation of database growth, pagination and exports during normal use;
-- exact packaged RC2 validation before its publication.
+- exact packaged RC3 validation before its publication.
 
 ## Future ideas
 
