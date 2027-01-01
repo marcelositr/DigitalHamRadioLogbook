@@ -9,7 +9,12 @@ use digital_ham_radio_logbook::database::{AdifImportPlan, QsoRepository};
 use digital_ham_radio_logbook::logging;
 use slint::ComponentHandle;
 
-slint::include_modules!();
+// Slint-generated code contains unsafe; allow it only inside this module.
+#[allow(unsafe_code)]
+mod ui {
+    slint::include_modules!();
+}
+use ui::*;
 
 mod app;
 
