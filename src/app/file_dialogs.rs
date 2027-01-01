@@ -1,5 +1,71 @@
 use super::*;
 
+/// A path chosen in a file dialog, validated for the text fields and the
+/// configuration file, which both hold UTF-8 strings.
+struct SelectedPath {
+    text: String,
+    directory_text: Option<String>,
+}
+
+/// Validate a dialog-chosen path (audit finding 35). A non-UTF-8 path
+/// used to be mangled by `to_string_lossy` into a *different* path that
+/// then failed confusingly or, worse, pointed somewhere else; now it is
+/// refused with a clear message and nothing is changed.
+fn selected_path(ui: &MainWindow, path: &Path) -> Option<SelectedPath> {
+    match validate_selected_path(path) {
+        Some(selected) => Some(selected),
+        None => {
+            logging::error("file dialog returned a non-UTF-8 path; refusing it");
+            set_status(
+                ui,
+                "The selected path is not valid UTF-8 and cannot be used. \
+                 Rename the file or folder (or move it) so its path is valid \
+                 UTF-8, then select it again.",
+                STATUS_ERROR,
+            );
+            None
+        }
+    }
+}
+
+fn validate_selected_path(path: &Path) -> Option<SelectedPath> {
+    let text = path.to_str()?;
+    Some(SelectedPath {
+        text: text.to_owned(),
+        // The parent of a UTF-8 path is UTF-8 too.
+        directory_text: path
+            .parent()
+            .and_then(|parent| parent.to_str())
+            .map(str::to_owned),
+    })
+}
+
+/// Remember the folder a file was chosen from, so the next dialog opens
+/// there. Returns false when saving failed (status already reported).
+fn remember_directory(
+    ui: &MainWindow,
+    app_config: &Rc<RefCell<AppConfig>>,
+    config_path: &Path,
+    directory_text: Option<String>,
+    update: impl FnOnce(&mut AppConfig, String),
+    selected_message: &str,
+) -> bool {
+    if let Some(directory) = directory_text {
+        let mut updated = app_config.borrow().clone();
+        update(&mut updated, directory);
+        if let Err(error) = config::save(config_path, &updated) {
+            set_status(
+                ui,
+                format!("{selected_message}, but could not remember folder: {error}"),
+                STATUS_WARNING,
+            );
+            return false;
+        }
+        *app_config.borrow_mut() = updated;
+    }
+    true
+}
+
 pub(crate) fn connect_file_dialog_handlers(
     ui: &MainWindow,
     app_config: &Rc<RefCell<AppConfig>>,
@@ -21,21 +87,20 @@ pub(crate) fn connect_file_dialog_handlers(
             dialog = dialog.set_directory(directory);
         }
         if let Some(path) = dialog.pick_file() {
-            ui.set_adif_path_text(path.to_string_lossy().into_owned().into());
-            if let Some(parent) = path.parent() {
-                let mut updated = import_config.borrow().clone();
-                updated.operational.adif_import_directory = parent.to_string_lossy().into_owned();
-                if let Err(error) = config::save(&import_config_path, &updated) {
-                    set_status(
-                        &ui,
-                        format!("ADIF selected, but could not remember folder: {error}"),
-                        STATUS_WARNING,
-                    );
-                    return;
-                }
-                *import_config.borrow_mut() = updated;
+            let Some(selected) = selected_path(&ui, &path) else {
+                return;
+            };
+            ui.set_adif_path_text(selected.text.into());
+            if remember_directory(
+                &ui,
+                &import_config,
+                &import_config_path,
+                selected.directory_text,
+                |config, directory| config.operational.adif_import_directory = directory,
+                "ADIF selected",
+            ) {
+                set_status(&ui, "ADIF import file selected", STATUS_INFO);
             }
-            set_status(&ui, "ADIF import file selected", STATUS_INFO);
         }
     });
 
@@ -56,21 +121,20 @@ pub(crate) fn connect_file_dialog_handlers(
             dialog = dialog.set_directory(directory);
         }
         if let Some(path) = dialog.save_file() {
-            ui.set_adif_path_text(path.to_string_lossy().into_owned().into());
-            if let Some(parent) = path.parent() {
-                let mut updated = export_config.borrow().clone();
-                updated.operational.adif_export_directory = parent.to_string_lossy().into_owned();
-                if let Err(error) = config::save(&export_config_path, &updated) {
-                    set_status(
-                        &ui,
-                        format!("Destination selected, but could not remember folder: {error}"),
-                        STATUS_WARNING,
-                    );
-                    return;
-                }
-                *export_config.borrow_mut() = updated;
+            let Some(selected) = selected_path(&ui, &path) else {
+                return;
+            };
+            ui.set_adif_path_text(selected.text.into());
+            if remember_directory(
+                &ui,
+                &export_config,
+                &export_config_path,
+                selected.directory_text,
+                |config, directory| config.operational.adif_export_directory = directory,
+                "Destination selected",
+            ) {
+                set_status(&ui, "ADIF export destination selected", STATUS_INFO);
             }
-            set_status(&ui, "ADIF export destination selected", STATUS_INFO);
         }
     });
 
@@ -90,21 +154,20 @@ pub(crate) fn connect_file_dialog_handlers(
             dialog = dialog.set_directory(directory);
         }
         if let Some(path) = dialog.save_file() {
-            ui.set_backup_path_text(path.to_string_lossy().into_owned().into());
-            if let Some(parent) = path.parent() {
-                let mut updated = backup_config.borrow().clone();
-                updated.operational.backup_directory = parent.to_string_lossy().into_owned();
-                if let Err(error) = config::save(&config_path, &updated) {
-                    set_status(
-                        &ui,
-                        format!("Destination selected, but could not remember folder: {error}"),
-                        STATUS_WARNING,
-                    );
-                    return;
-                }
-                *backup_config.borrow_mut() = updated;
+            let Some(selected) = selected_path(&ui, &path) else {
+                return;
+            };
+            ui.set_backup_path_text(selected.text.into());
+            if remember_directory(
+                &ui,
+                &backup_config,
+                &config_path,
+                selected.directory_text,
+                |config, directory| config.operational.backup_directory = directory,
+                "Destination selected",
+            ) {
+                set_status(&ui, "Backup destination selected", STATUS_INFO);
             }
-            set_status(&ui, "Backup destination selected", STATUS_INFO);
         }
     });
 }
@@ -112,4 +175,26 @@ pub(crate) fn connect_file_dialog_handlers(
 pub(crate) fn suggested_filename(prefix: &str, extension: &str) -> String {
     let date = DateTime::<Utc>::from(SystemTime::now()).format("%Y-%m-%d");
     format!("{prefix}-{date}.{extension}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding 35: dialog paths that are not UTF-8 are refused, not
+    /// lossy-mangled into a different path.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_dialog_path_is_refused_not_mangled() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/log-\xff.adi"));
+        assert!(validate_selected_path(&path).is_none());
+
+        let selected = validate_selected_path(Path::new("/tmp/configuração/log.adi")).unwrap();
+        assert_eq!(selected.text, "/tmp/configuração/log.adi");
+        assert_eq!(
+            selected.directory_text.as_deref(),
+            Some("/tmp/configuração")
+        );
+    }
 }

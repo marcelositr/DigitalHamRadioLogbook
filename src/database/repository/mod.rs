@@ -67,6 +67,39 @@ pub enum QsoSelection {
     Ysf(YsfFilter),
 }
 
+/// Result of an optimistic-concurrency QSO update (audit finding 18).
+///
+/// The `*_if_unchanged` update methods only write when the stored
+/// `updated_at_utc` still equals the value the caller loaded when the
+/// record was opened for editing, so a stale editor (or a second
+/// writer) can never silently overwrite a newer version. `Conflict`
+/// means the record still exists but changed underneath the caller;
+/// nothing was written. `NotFound` means the id no longer exists.
+///
+/// The `is_*` helpers exist so callers in the binary crate can branch
+/// on the outcome without naming the type until it is re-exported from
+/// `database::mod`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QsoUpdateOutcome {
+    Updated,
+    NotFound,
+    Conflict,
+}
+
+impl QsoUpdateOutcome {
+    pub fn is_updated(&self) -> bool {
+        matches!(self, Self::Updated)
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound)
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdifImportReport {
     pub imported: usize,
@@ -365,18 +398,52 @@ impl QsoRepository {
         metadata: &YsfMetadata,
         now_utc: i64,
     ) -> Result<bool> {
+        Ok(self
+            .update_ysf_expected(qso_id, qso, metadata, None, now_utc)?
+            .is_updated())
+    }
+
+    /// Optimistic-concurrency variant of `update_ysf`: writes only when the
+    /// stored `updated_at_utc` still equals `expected_updated_at_utc`
+    /// (the value loaded when the record was opened). See
+    /// [`QsoUpdateOutcome`].
+    pub fn update_ysf_if_unchanged(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &YsfMetadata,
+        expected_updated_at_utc: i64,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
+        self.update_ysf_expected(
+            qso_id,
+            qso,
+            metadata,
+            Some(expected_updated_at_utc),
+            now_utc,
+        )
+    }
+
+    fn update_ysf_expected(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &YsfMetadata,
+        expected_updated_at_utc: Option<i64>,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
         require_mode(qso, "C4FM")?;
         let transaction = write_transaction(&self.connection)?;
-        let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
-        if !changed {
+        let outcome = update_qso(&transaction, qso_id, qso, expected_updated_at_utc, now_utc)?;
+        if !outcome.is_updated() {
             transaction.rollback()?;
-            return Ok(false);
+            return Ok(outcome);
         }
         reconcile_adif_extra_fields(&transaction, qso_id, &qso.mode)?;
         delete_mode_metadata(&transaction, qso_id)?;
         insert_ysf_metadata(&transaction, qso_id, metadata)?;
         transaction.commit()?;
-        Ok(true)
+        Ok(QsoUpdateOutcome::Updated)
     }
 
     pub fn get_ysf_metadata(&self, qso_id: i64) -> Result<Option<YsfMetadata>> {
@@ -398,18 +465,52 @@ impl QsoRepository {
         metadata: &DStarMetadata,
         now_utc: i64,
     ) -> Result<bool> {
+        Ok(self
+            .update_dstar_expected(qso_id, qso, metadata, None, now_utc)?
+            .is_updated())
+    }
+
+    /// Optimistic-concurrency variant of `update_dstar`: writes only when the
+    /// stored `updated_at_utc` still equals `expected_updated_at_utc`
+    /// (the value loaded when the record was opened). See
+    /// [`QsoUpdateOutcome`].
+    pub fn update_dstar_if_unchanged(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &DStarMetadata,
+        expected_updated_at_utc: i64,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
+        self.update_dstar_expected(
+            qso_id,
+            qso,
+            metadata,
+            Some(expected_updated_at_utc),
+            now_utc,
+        )
+    }
+
+    fn update_dstar_expected(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &DStarMetadata,
+        expected_updated_at_utc: Option<i64>,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
         require_mode(qso, "DSTAR")?;
         let transaction = write_transaction(&self.connection)?;
-        let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
-        if !changed {
+        let outcome = update_qso(&transaction, qso_id, qso, expected_updated_at_utc, now_utc)?;
+        if !outcome.is_updated() {
             transaction.rollback()?;
-            return Ok(false);
+            return Ok(outcome);
         }
         reconcile_adif_extra_fields(&transaction, qso_id, &qso.mode)?;
         delete_mode_metadata(&transaction, qso_id)?;
         insert_dstar_metadata(&transaction, qso_id, metadata)?;
         transaction.commit()?;
-        Ok(true)
+        Ok(QsoUpdateOutcome::Updated)
     }
 
     pub fn get_dstar_metadata(&self, qso_id: i64) -> Result<Option<DStarMetadata>> {
@@ -430,18 +531,52 @@ impl QsoRepository {
         metadata: &Ft8Metadata,
         now_utc: i64,
     ) -> Result<bool> {
+        Ok(self
+            .update_ft8_expected(qso_id, qso, metadata, None, now_utc)?
+            .is_updated())
+    }
+
+    /// Optimistic-concurrency variant of `update_ft8`: writes only when the
+    /// stored `updated_at_utc` still equals `expected_updated_at_utc`
+    /// (the value loaded when the record was opened). See
+    /// [`QsoUpdateOutcome`].
+    pub fn update_ft8_if_unchanged(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &Ft8Metadata,
+        expected_updated_at_utc: i64,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
+        self.update_ft8_expected(
+            qso_id,
+            qso,
+            metadata,
+            Some(expected_updated_at_utc),
+            now_utc,
+        )
+    }
+
+    fn update_ft8_expected(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &Ft8Metadata,
+        expected_updated_at_utc: Option<i64>,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
         require_mode(qso, "FT8")?;
         let transaction = write_transaction(&self.connection)?;
-        let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
-        if !changed {
+        let outcome = update_qso(&transaction, qso_id, qso, expected_updated_at_utc, now_utc)?;
+        if !outcome.is_updated() {
             transaction.rollback()?;
-            return Ok(false);
+            return Ok(outcome);
         }
         reconcile_adif_extra_fields(&transaction, qso_id, &qso.mode)?;
         delete_mode_metadata(&transaction, qso_id)?;
         insert_ft8_metadata(&transaction, qso_id, metadata)?;
         transaction.commit()?;
-        Ok(true)
+        Ok(QsoUpdateOutcome::Updated)
     }
 
     pub fn get_ft8_metadata(&self, qso_id: i64) -> Result<Option<Ft8Metadata>> {
@@ -463,12 +598,46 @@ impl QsoRepository {
         metadata: &DmrMetadata,
         now_utc: i64,
     ) -> Result<bool> {
+        Ok(self
+            .update_dmr_expected(qso_id, qso, metadata, None, now_utc)?
+            .is_updated())
+    }
+
+    /// Optimistic-concurrency variant of `update_dmr`: writes only when the
+    /// stored `updated_at_utc` still equals `expected_updated_at_utc`
+    /// (the value loaded when the record was opened). See
+    /// [`QsoUpdateOutcome`].
+    pub fn update_dmr_if_unchanged(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &DmrMetadata,
+        expected_updated_at_utc: i64,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
+        self.update_dmr_expected(
+            qso_id,
+            qso,
+            metadata,
+            Some(expected_updated_at_utc),
+            now_utc,
+        )
+    }
+
+    fn update_dmr_expected(
+        &self,
+        qso_id: i64,
+        qso: &NewQso,
+        metadata: &DmrMetadata,
+        expected_updated_at_utc: Option<i64>,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
         require_mode(qso, "DMR")?;
         let transaction = write_transaction(&self.connection)?;
-        let changed = update_qso(&transaction, qso_id, qso, now_utc)?;
-        if !changed {
+        let outcome = update_qso(&transaction, qso_id, qso, expected_updated_at_utc, now_utc)?;
+        if !outcome.is_updated() {
             transaction.rollback()?;
-            return Ok(false);
+            return Ok(outcome);
         }
         reconcile_adif_extra_fields(&transaction, qso_id, &qso.mode)?;
         // Finding 7: editor has no RX/TX fields; never erase stored ones.
@@ -486,7 +655,7 @@ impl QsoRepository {
         delete_mode_metadata(&transaction, qso_id)?;
         insert_dmr_metadata(&transaction, qso_id, &preserved)?;
         transaction.commit()?;
-        Ok(true)
+        Ok(QsoUpdateOutcome::Updated)
     }
 
     pub fn get_dmr_metadata(&self, qso_id: i64) -> Result<Option<DmrMetadata>> {
@@ -513,17 +682,41 @@ impl QsoRepository {
     /// `update_dstar` or `update_ysf` so the metadata row is written in
     /// the same transaction.
     pub fn update(&self, id: i64, qso: &NewQso, now_utc: i64) -> Result<bool> {
+        Ok(self.update_expected(id, qso, None, now_utc)?.is_updated())
+    }
+
+    /// Optimistic-concurrency variant of `update`: writes only when the
+    /// stored `updated_at_utc` still equals `expected_updated_at_utc`
+    /// (the value loaded when the record was opened). See
+    /// [`QsoUpdateOutcome`].
+    pub fn update_if_unchanged(
+        &self,
+        id: i64,
+        qso: &NewQso,
+        expected_updated_at_utc: i64,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
+        self.update_expected(id, qso, Some(expected_updated_at_utc), now_utc)
+    }
+
+    fn update_expected(
+        &self,
+        id: i64,
+        qso: &NewQso,
+        expected_updated_at_utc: Option<i64>,
+        now_utc: i64,
+    ) -> Result<QsoUpdateOutcome> {
         reject_specialized_mode(qso)?;
         let transaction = write_transaction(&self.connection)?;
-        let changed = update_qso(&transaction, id, qso, now_utc)?;
-        if !changed {
+        let outcome = update_qso(&transaction, id, qso, expected_updated_at_utc, now_utc)?;
+        if !outcome.is_updated() {
             transaction.rollback()?;
-            return Ok(false);
+            return Ok(outcome);
         }
         reconcile_adif_extra_fields(&transaction, id, &qso.mode)?;
         delete_mode_metadata(&transaction, id)?;
         transaction.commit()?;
-        Ok(true)
+        Ok(QsoUpdateOutcome::Updated)
     }
 
     pub fn delete(&self, id: i64) -> Result<bool> {
@@ -583,7 +776,24 @@ fn require_mode(qso: &NewQso, expected: &str) -> Result<()> {
     }
 }
 
-fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> Result<bool> {
+/// Update one QSO row, optionally guarded by optimistic concurrency
+/// (audit finding 18): when `expected_updated_at_utc` is `Some`, the
+/// write only lands if the stored `updated_at_utc` still equals it
+/// (`WHERE id = ? AND updated_at_utc = ?`); a row that exists with a
+/// different version yields [`QsoUpdateOutcome::Conflict`] and is left
+/// untouched, a missing id yields [`QsoUpdateOutcome::NotFound`].
+///
+/// `updated_at_utc` always advances (`MAX(now, updated_at_utc + 1)`):
+/// with one-second resolution a same-second rewrite would otherwise
+/// keep the same version and a stale editor holding that version
+/// would pass the guard after an intervening write.
+fn update_qso(
+    connection: &Connection,
+    id: i64,
+    qso: &NewQso,
+    expected_updated_at_utc: Option<i64>,
+    now_utc: i64,
+) -> Result<QsoUpdateOutcome> {
     let changed = connection.execute(
         "UPDATE qsos
          SET callsign = ?1, datetime_start_utc = ?2, frequency_hz = ?3,
@@ -591,8 +801,9 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
              grid_locator = ?8, name = ?9, qth = ?10, notes = ?11,
              datetime_end_utc = COALESCE(?12, datetime_end_utc),
              submode = COALESCE(?13, submode),
-             updated_at_utc = ?14
-         WHERE id = ?15",
+             updated_at_utc = MAX(?14, updated_at_utc + 1)
+         WHERE id = ?15
+           AND (?16 IS NULL OR updated_at_utc = ?16)",
         params![
             qso.callsign,
             qso.datetime_start_utc,
@@ -608,10 +819,26 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
             qso.datetime_end_utc,
             qso.submode,
             now_utc,
-            id
+            id,
+            expected_updated_at_utc
         ],
     )?;
-    Ok(changed > 0)
+    if changed > 0 {
+        return Ok(QsoUpdateOutcome::Updated);
+    }
+    // No row matched: either the id is gone or its version moved.
+    // Distinguish inside the caller's transaction so the answer is
+    // consistent with the attempted write.
+    let exists = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM qsos WHERE id = ?1)",
+        params![id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(if exists {
+        QsoUpdateOutcome::Conflict
+    } else {
+        QsoUpdateOutcome::NotFound
+    })
 }
 
 fn insert_qso(connection: &Connection, qso: &NewQso, now_utc: i64) -> Result<i64> {
@@ -1983,6 +2210,100 @@ mod tests {
         assert!(repository.delete(id).unwrap());
         assert!(repository.list().unwrap().is_empty());
         assert!(!repository.delete(id).unwrap());
+    }
+
+    #[test]
+    fn optimistic_update_writes_only_when_version_still_matches() {
+        // Finding 18: a stale editor must not overwrite a newer version.
+        let repository = QsoRepository::in_memory().unwrap();
+        let original = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "FM").unwrap();
+        let id = repository.insert(&original, 1_700_000_100).unwrap();
+
+        // Same-second rewrite: the version must still advance, or a
+        // stale holder of 1_700_000_100 would pass the guard below.
+        let first_edit = NewQso::new("PU2XYZ", 1_700_000_000, 438_500_000, "FM")
+            .unwrap()
+            .with_common_fields(CommonQsoFields {
+                notes: "first edit".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let outcome = repository
+            .update_if_unchanged(id, &first_edit, 1_700_000_100, 1_700_000_100)
+            .unwrap();
+        assert_eq!(outcome, QsoUpdateOutcome::Updated);
+        let stored = repository.list().unwrap().remove(0);
+        assert_eq!(stored.notes, "first edit");
+        assert_eq!(stored.updated_at_utc, 1_700_000_101);
+
+        // The stale editor still holds version 1_700_000_100: conflict,
+        // and the stored record is byte-for-byte the first edit.
+        let stale_edit = NewQso::new("PY2OLD", 1_700_000_000, 145_500_000, "M17")
+            .unwrap()
+            .with_common_fields(CommonQsoFields {
+                notes: "stale overwrite".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let outcome = repository
+            .update_if_unchanged(id, &stale_edit, 1_700_000_100, 1_700_000_200)
+            .unwrap();
+        assert_eq!(outcome, QsoUpdateOutcome::Conflict);
+        let stored = repository.list().unwrap().remove(0);
+        assert_eq!(stored.callsign, "PU2XYZ");
+        assert_eq!(stored.notes, "first edit");
+        assert_eq!(stored.updated_at_utc, 1_700_000_101);
+
+        // A missing id is NotFound, not a conflict.
+        let outcome = repository
+            .update_if_unchanged(id + 999, &stale_edit, 1_700_000_100, 1_700_000_200)
+            .unwrap();
+        assert_eq!(outcome, QsoUpdateOutcome::NotFound);
+    }
+
+    #[test]
+    fn optimistic_specialized_update_conflict_keeps_newer_metadata() {
+        // Finding 18, specialized path: the conflict must roll back the
+        // whole transaction, metadata row included.
+        let repository = QsoRepository::in_memory().unwrap();
+        let dmr_qso = NewQso::new("PU2DMR", 1_700_000_000, 438_500_000, "DMR").unwrap();
+        let original = DmrMetadata::from_input(DmrMetadataInput {
+            talkgroup: "724".into(),
+            call_type: "group".into(),
+            access_type: "simplex".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let qso_id = repository.insert_dmr(&dmr_qso, &original, 10).unwrap();
+
+        // Another writer moves the record to talkgroup 91, version 11.
+        let newer = DmrMetadata::from_input(DmrMetadataInput {
+            talkgroup: "91".into(),
+            call_type: "group".into(),
+            access_type: "simplex".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            repository
+                .update_dmr_if_unchanged(qso_id, &dmr_qso, &newer, 10, 11)
+                .unwrap(),
+            QsoUpdateOutcome::Updated
+        );
+
+        // Stale editor (version 10) tries to restore talkgroup 724 and
+        // rename the callsign: conflict, nothing changes.
+        let stale_qso = NewQso::new("PY2OLD", 1_700_000_000, 438_500_000, "DMR").unwrap();
+        assert_eq!(
+            repository
+                .update_dmr_if_unchanged(qso_id, &stale_qso, &original, 10, 12)
+                .unwrap(),
+            QsoUpdateOutcome::Conflict
+        );
+        let stored = repository.list().unwrap().remove(0);
+        assert_eq!(stored.callsign, "PU2DMR");
+        assert_eq!(stored.updated_at_utc, 11);
+        assert_eq!(repository.get_dmr_metadata(qso_id).unwrap(), Some(newer));
     }
 
     #[test]

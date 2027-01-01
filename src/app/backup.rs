@@ -1,3 +1,4 @@
+use super::worker::{already_running_status, is_cancellation, JobKind, Worker};
 use super::*;
 
 /// Rotating snapshots kept next to the database.
@@ -19,53 +20,118 @@ pub(crate) fn take_rotating_snapshot(
     )
 }
 
-pub(crate) fn connect_backup_handler(
-    ui: &MainWindow,
-    repository: &Rc<QsoRepository>,
-    database_path: PathBuf,
-) {
+/// Backup/health/verify/restore handlers. The heavy work runs on the
+/// background worker (finding 16) with a repository connection opened
+/// inside the worker from `database_path`; file dialogs and the restore
+/// confirmation stay on the UI thread, between worker phases.
+pub(crate) fn connect_backup_handler(ui: &MainWindow, database_path: PathBuf, worker: &Worker) {
+    // --- Create backup -------------------------------------------------
     let weak_ui = ui.as_weak();
-    let backup_repository = Rc::clone(repository);
+    let backup_worker = worker.clone();
+    let backup_database_path = database_path.clone();
     ui.on_backup_database(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        let result = (|| -> Result<(), Box<dyn Error>> {
-            let path_text = ui.get_backup_path_text();
-            let path = required_backup_path(path_text.as_str())?;
-            backup_repository.backup_to(path)?;
-            logging::info("database backup completed");
-            Ok(())
-        })();
-        match result {
-            Ok(()) => set_status(&ui, "Database backup created", STATUS_SUCCESS),
+        let destination = match required_backup_path(ui.get_backup_path_text().as_str()) {
+            Ok(path) => path.to_path_buf(),
             Err(error) => {
-                logging::error(&format!("database backup failed: {error}"));
                 set_status(
                     &ui,
                     actionable_error("Could not create backup", error.as_ref()),
                     STATUS_ERROR,
                 );
+                return;
             }
+        };
+        let database_path = backup_database_path.clone();
+        // `backup_to` (VACUUM INTO + verify + publish) is monolithic:
+        // cancellation is honored before it starts, never mid-publish,
+        // and a created backup always reports its real outcome.
+        let started = backup_worker.spawn(
+            &ui,
+            JobKind::Backup,
+            "Database backup",
+            move |token| {
+                let result = (|| -> Result<(), Box<dyn Error>> {
+                    token.check()?;
+                    let repository = QsoRepository::open(&database_path)?;
+                    token.check()?;
+                    repository.backup_to(&destination)?;
+                    logging::info("database backup completed");
+                    Ok(())
+                })();
+                result.map_err(|error| {
+                    if is_cancellation(error.as_ref()) {
+                        BackupFailure::Cancelled
+                    } else {
+                        logging::error(&format!("database backup failed: {error}"));
+                        BackupFailure::Failed(actionable_error(
+                            "Could not create backup",
+                            error.as_ref(),
+                        ))
+                    }
+                })
+            },
+            move |ui, result| match result {
+                Ok(()) => set_status(ui, "Database backup created", STATUS_SUCCESS),
+                Err(BackupFailure::Cancelled) => set_status(
+                    ui,
+                    "Database backup cancelled; no backup was created",
+                    STATUS_INFO,
+                ),
+                Err(BackupFailure::Failed(message)) => set_status(ui, message, STATUS_ERROR),
+            },
+        );
+        if started {
+            set_status(&ui, "Creating database backup…", STATUS_INFO);
+        } else {
+            already_running_status(&ui, &backup_worker);
         }
     });
 
+    // --- Data health ---------------------------------------------------
     let weak_ui = ui.as_weak();
+    let health_worker = worker.clone();
     let health_database_path = database_path.clone();
     ui.on_check_data_health(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        let report = inspect_database(&health_database_path);
-        logging::info(&format!("data health check completed: {:?}", report.status));
-        present_health_report(&ui, "Active logbook health", &report, "");
+        let database_path = health_database_path.clone();
+        // `inspect_database` is a monolithic read-only check; cancelling
+        // mid-check discards the completed report instead of showing it.
+        let started = health_worker.spawn(
+            &ui,
+            JobKind::Health,
+            "Data health check",
+            move |_token| {
+                let report = inspect_database(&database_path);
+                logging::info(&format!("data health check completed: {:?}", report.status));
+                report
+            },
+            move |ui, report| {
+                present_health_report(ui, "Active logbook health", &report, "");
+            },
+        );
+        if started {
+            set_status(&ui, "Checking data health…", STATUS_INFO);
+        } else {
+            already_running_status(&ui, &health_worker);
+        }
     });
 
+    // --- Verify backup -------------------------------------------------
     let weak_ui = ui.as_weak();
+    let verify_worker = worker.clone();
     ui.on_verify_backup(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
+        if verify_worker.is_busy() {
+            already_running_status(&ui, &verify_worker);
+            return;
+        }
         let Some(path) = FileDialog::new()
             .set_title("Select a database backup to verify")
             .add_filter("SQLite database", &["sqlite3", "sqlite", "db"])
@@ -73,27 +139,48 @@ pub(crate) fn connect_backup_handler(
         else {
             return;
         };
-        // Read-only preview: health inspection plus a QSO count taken from
-        // a strictly read-only connection. The chosen file is not modified.
-        let preview = preview_backup(&path);
-        logging::info(&format!(
-            "backup verification completed: {:?}",
-            preview.report.status
-        ));
-        present_health_report(
+        // Read-only preview: health inspection plus a QSO count taken
+        // from a strictly read-only connection. The chosen file is not
+        // modified.
+        let started = verify_worker.spawn(
             &ui,
+            JobKind::VerifyBackup,
             "Backup verification",
-            &preview.report,
-            &preview.describe(),
+            move |_token| {
+                let preview = preview_backup(&path);
+                logging::info(&format!(
+                    "backup verification completed: {:?}",
+                    preview.report.status
+                ));
+                preview
+            },
+            move |ui, preview| {
+                present_health_report(
+                    ui,
+                    "Backup verification",
+                    &preview.report,
+                    &preview.describe(),
+                );
+            },
         );
+        if started {
+            set_status(&ui, "Verifying backup…", STATUS_INFO);
+        } else {
+            already_running_status(&ui, &verify_worker);
+        }
     });
 
+    // --- Restore backup ------------------------------------------------
     let weak_ui = ui.as_weak();
-    let repository = Rc::clone(repository);
+    let restore_worker = worker.clone();
     ui.on_restore_backup(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
+        if restore_worker.is_busy() {
+            already_running_status(&ui, &restore_worker);
+            return;
+        }
         let Some(path) = FileDialog::new()
             .set_title("Select a database backup to restore")
             .add_filter("SQLite database", &["sqlite3", "sqlite", "db"])
@@ -101,62 +188,123 @@ pub(crate) fn connect_backup_handler(
         else {
             return;
         };
-        let preview = preview_backup(&path);
-        if !matches!(
-            preview.report.status,
-            HealthStatus::HealthyCurrent | HealthStatus::HealthyMigratableOld
-        ) {
-            present_health_report(
-                &ui,
-                "Backup verification",
-                &preview.report,
-                &preview.describe(),
-            );
-            set_status(
-                &ui,
-                "Restore refused: backup did not pass verification",
-                STATUS_ERROR,
-            );
-            return;
-        }
-        let confirmed = rfd::MessageDialog::new()
-            .set_title("Restore backup?")
-            .set_description(format!(
-                "Replace the active logbook with this backup ({} QSO(s))? \
-                 A snapshot of the current database is kept, and the \
-                 application will close so it can reopen on the restored file.",
-                preview.qso_count.unwrap_or(0)
-            ))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if confirmed != rfd::MessageDialogResult::Yes {
-            return;
-        }
-        match restore_backup(&repository, &database_path, &path) {
-            Ok(outcome) => {
-                logging::info("database restore completed; restart required");
-                let _ = rfd::MessageDialog::new()
-                    .set_title("Restore complete")
+        // Phase 1 (worker): read-only verification of the chosen file.
+        // Phase 2 (worker, after the UI-thread confirmation below): the
+        // restore itself. Cancellation is honored between phases and
+        // before the restore starts; once `restore_backup` is swapping
+        // files it runs to completion and reports its real outcome.
+        let worker = restore_worker.clone();
+        let database_path = database_path.clone();
+        let chosen = path.clone();
+        let started = restore_worker.spawn(
+            &ui,
+            JobKind::RestorePreview,
+            "Backup verification",
+            move |_token| preview_backup(&path),
+            move |ui, preview| {
+                if !matches!(
+                    preview.report.status,
+                    HealthStatus::HealthyCurrent | HealthStatus::HealthyMigratableOld
+                ) {
+                    present_health_report(
+                        ui,
+                        "Backup verification",
+                        &preview.report,
+                        &preview.describe(),
+                    );
+                    set_status(
+                        ui,
+                        "Restore refused: backup did not pass verification",
+                        STATUS_ERROR,
+                    );
+                    return;
+                }
+                let confirmed = rfd::MessageDialog::new()
+                    .set_title("Restore backup?")
                     .set_description(format!(
-                        "Backup restored. Previous database snapshot kept at {}. \
-                         The application will now close; reopen it to use the restored logbook.",
-                        outcome.snapshot_path.display()
+                        "Replace the active logbook with this backup ({} QSO(s))? \
+                         A snapshot of the current database is kept, and the \
+                         application will close so it can reopen on the restored file.",
+                        preview.qso_count.unwrap_or(0)
                     ))
-                    .set_buttons(rfd::MessageButtons::Ok)
+                    .set_buttons(rfd::MessageButtons::YesNo)
                     .show();
-                let _ = ui.window().hide();
-                slint::quit_event_loop().ok();
-            }
-            Err(error) => {
-                logging::error(&format!("database restore failed: {error}"));
-                set_status(
-                    &ui,
-                    actionable_error("Could not restore backup", error.as_ref()),
-                    STATUS_ERROR,
+                if confirmed != rfd::MessageDialogResult::Yes {
+                    set_status(ui, "Restore cancelled; no changes made", STATUS_INFO);
+                    return;
+                }
+                let started = worker.spawn(
+                    ui,
+                    JobKind::Restore,
+                    "Database restore",
+                    move |token| {
+                        let result = (|| -> Result<RestoreOutcome, Box<dyn Error>> {
+                            token.check()?;
+                            let repository = QsoRepository::open(&database_path)?;
+                            token.check()?;
+                            restore_backup(&repository, &database_path, &chosen)
+                        })();
+                        result.map_err(|error| {
+                            if is_cancellation(error.as_ref()) {
+                                BackupFailure::Cancelled
+                            } else {
+                                logging::error(&format!(
+                                    "database restore failed: {error}"
+                                ));
+                                BackupFailure::Failed(actionable_error(
+                                    "Could not restore backup",
+                                    error.as_ref(),
+                                ))
+                            }
+                        })
+                    },
+                    move |ui, result| match result {
+                        Ok(outcome) => {
+                            logging::info(
+                                "database restore completed; restart required",
+                            );
+                            let _ = rfd::MessageDialog::new()
+                                .set_title("Restore complete")
+                                .set_description(format!(
+                                    "Backup restored. Previous database snapshot kept at {}. \
+                                     The application will now close; reopen it to use the restored logbook.",
+                                    outcome.snapshot_path.display()
+                                ))
+                                .set_buttons(rfd::MessageButtons::Ok)
+                                .show();
+                            let _ = ui.window().hide();
+                            slint::quit_event_loop().ok();
+                        }
+                        Err(BackupFailure::Cancelled) => set_status(
+                            ui,
+                            "Database restore cancelled before it started; \
+                             no changes made",
+                            STATUS_INFO,
+                        ),
+                        Err(BackupFailure::Failed(message)) => {
+                            set_status(ui, message, STATUS_ERROR)
+                        }
+                    },
                 );
-            }
+                if started {
+                    set_status(ui, "Restoring database backup…", STATUS_INFO);
+                } else {
+                    already_running_status(ui, &worker);
+                }
+            },
+        );
+        if started {
+            set_status(&ui, "Verifying backup before restore…", STATUS_INFO);
+        } else {
+            already_running_status(&ui, &restore_worker);
         }
     });
+}
+
+/// How a backup/restore job failed, formatted for the status line.
+enum BackupFailure {
+    Cancelled,
+    Failed(String),
 }
 
 fn present_health_report(ui: &MainWindow, title: &str, report: &HealthReport, extra: &str) {
@@ -194,12 +342,12 @@ fn present_health_report(ui: &MainWindow, title: &str, report: &HealthReport, ex
     set_status(ui, summary, kind);
 }
 
-pub(crate) fn required_backup_path(input: &str) -> Result<&Path, Box<dyn Error>> {
-    let input = input.trim();
-    if input.is_empty() {
+pub(crate) fn required_backup_path(input: &str) -> Result<PathBuf, Box<dyn Error>> {
+    if input.trim().is_empty() {
         return Err("Enter a backup file path".into());
     }
-    let path = Path::new(input);
+    // `~`/relative normalized like ADIF paths (finding 35).
+    let path = super::paths::normalize_user_path(input)?;
     match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension) if extension.eq_ignore_ascii_case("sqlite3") => Ok(path),
         _ => Err("Backup file path must end in .sqlite3".into()),
@@ -516,6 +664,12 @@ mod tests {
         assert!(required_backup_path("/tmp/logbook-backup.sqlite3").is_ok());
         assert!(required_backup_path("").is_err());
         assert!(required_backup_path("/tmp/logbook.db").is_err());
+        assert!(required_backup_path("backup.sqlite3")
+            .unwrap()
+            .is_absolute());
+        assert!(required_backup_path("~/backup.sqlite3")
+            .unwrap()
+            .is_absolute());
     }
 
     #[test]

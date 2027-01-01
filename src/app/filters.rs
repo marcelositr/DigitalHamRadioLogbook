@@ -1,5 +1,15 @@
 use super::*;
 
+// Audit finding 32: search/filter/clear must not mutate the UI before
+// the refresh succeeds. The applied-filter banner (`active-filter` /
+// `filters-applied`) is synced from the effective query inside
+// `refresh_qso_list` after a successful refresh; these handlers only
+// collapse the panel, clear fields and report status after success.
+// On failure the previous query is restored and the fields/banner
+// keep describing the view still on screen. Success statuses name
+// the effective query (`LogbookQuery::describe`) because that is
+// exactly what "Export current results" exports.
+
 pub(crate) fn connect_dmr_filter_handlers(
     ui: &MainWindow,
     repository: &Rc<QsoRepository>,
@@ -41,9 +51,15 @@ pub(crate) fn connect_dmr_filter_handlers(
         })();
         match result {
             Ok(()) => {
-                ui.set_filters_applied(true);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "DMR filters applied", STATUS_SUCCESS);
+                set_status(
+                    &ui,
+                    format!(
+                        "DMR filters applied — current results: {}",
+                        filter_state.borrow().query.describe()
+                    ),
+                    STATUS_SUCCESS,
+                );
             }
             Err(error) => set_status(
                 &ui,
@@ -60,7 +76,6 @@ pub(crate) fn connect_dmr_filter_handlers(
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        clear_dmr_filter_fields(&ui);
         let previous_state = clear_state.borrow().clone();
         {
             let mut state = clear_state.borrow_mut();
@@ -69,9 +84,19 @@ pub(crate) fn connect_dmr_filter_handlers(
         }
         match refresh_qso_list(&ui, &clear_repository, &clear_state) {
             Ok(()) => {
-                ui.set_filters_applied(false);
+                // Fields are cleared only after the unfiltered view
+                // is actually on screen; on failure they keep the
+                // values of the filter still in effect.
+                clear_dmr_filter_fields(&ui);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "DMR filters cleared", STATUS_INFO);
+                set_status(
+                    &ui,
+                    format!(
+                        "DMR filters cleared — current results: {}",
+                        clear_state.borrow().query.describe()
+                    ),
+                    STATUS_INFO,
+                );
             }
             Err(error) => {
                 *clear_state.borrow_mut() = previous_state;
@@ -163,9 +188,15 @@ pub(crate) fn connect_ft8_filter_handlers(
         })();
         match result {
             Ok(()) => {
-                ui.set_filters_applied(true);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "FT8 filters applied", STATUS_SUCCESS);
+                set_status(
+                    &ui,
+                    format!(
+                        "FT8 filters applied — current results: {}",
+                        filter_state.borrow().query.describe()
+                    ),
+                    STATUS_SUCCESS,
+                );
             }
             Err(error) => set_status(
                 &ui,
@@ -182,7 +213,6 @@ pub(crate) fn connect_ft8_filter_handlers(
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        clear_ft8_filter_fields(&ui);
         let previous_state = clear_state.borrow().clone();
         {
             let mut state = clear_state.borrow_mut();
@@ -191,9 +221,19 @@ pub(crate) fn connect_ft8_filter_handlers(
         }
         match refresh_qso_list(&ui, &clear_repository, &clear_state) {
             Ok(()) => {
-                ui.set_filters_applied(false);
+                // Fields are cleared only after the unfiltered view
+                // is actually on screen; on failure they keep the
+                // values of the filter still in effect.
+                clear_ft8_filter_fields(&ui);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "FT8 filters cleared", STATUS_INFO);
+                set_status(
+                    &ui,
+                    format!(
+                        "FT8 filters cleared — current results: {}",
+                        clear_state.borrow().query.describe()
+                    ),
+                    STATUS_INFO,
+                );
             }
             Err(error) => {
                 *clear_state.borrow_mut() = previous_state;
@@ -226,9 +266,15 @@ pub(crate) fn connect_dstar_filter_handlers(
         }
         match refresh_qso_list(&ui, &filter_repository, &filter_state) {
             Ok(()) => {
-                ui.set_filters_applied(true);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "D-STAR filters applied", STATUS_SUCCESS);
+                set_status(
+                    &ui,
+                    format!(
+                        "D-STAR filters applied — current results: {}",
+                        filter_state.borrow().query.describe()
+                    ),
+                    STATUS_SUCCESS,
+                );
             }
             Err(error) => {
                 *filter_state.borrow_mut() = previous_state;
@@ -246,9 +292,6 @@ pub(crate) fn connect_dstar_filter_handlers(
     let clear_state = Rc::clone(state);
     ui.on_clear_dstar_filter(move || {
         let Some(ui) = weak_ui.upgrade() else { return };
-        ui.set_dstar_filter_reflector_text("".into());
-        ui.set_dstar_filter_module_text("".into());
-        ui.set_dstar_filter_rpt1_text("".into());
         let previous_state = clear_state.borrow().clone();
         {
             let mut state = clear_state.borrow_mut();
@@ -257,9 +300,19 @@ pub(crate) fn connect_dstar_filter_handlers(
         }
         match refresh_qso_list(&ui, &clear_repository, &clear_state) {
             Ok(()) => {
-                ui.set_filters_applied(false);
+                // Fields are cleared only after the unfiltered view
+                // is actually on screen; on failure they keep the
+                // values of the filter still in effect.
+                clear_dstar_filter_fields(&ui);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "D-STAR filters cleared", STATUS_INFO);
+                set_status(
+                    &ui,
+                    format!(
+                        "D-STAR filters cleared — current results: {}",
+                        clear_state.borrow().query.describe()
+                    ),
+                    STATUS_INFO,
+                );
             }
             Err(error) => {
                 *clear_state.borrow_mut() = previous_state;
@@ -299,9 +352,15 @@ pub(crate) fn connect_ysf_filter_handlers(
         })();
         match result {
             Ok(()) => {
-                ui.set_filters_applied(true);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "YSF/C4FM filters applied", STATUS_SUCCESS);
+                set_status(
+                    &ui,
+                    format!(
+                        "YSF/C4FM filters applied — current results: {}",
+                        filter_state.borrow().query.describe()
+                    ),
+                    STATUS_SUCCESS,
+                );
             }
             Err(error) => set_status(
                 &ui,
@@ -316,9 +375,6 @@ pub(crate) fn connect_ysf_filter_handlers(
     let clear_state = Rc::clone(state);
     ui.on_clear_ysf_filter(move || {
         let Some(ui) = weak_ui.upgrade() else { return };
-        ui.set_ysf_filter_room_text("".into());
-        ui.set_ysf_filter_node_text("".into());
-        ui.set_ysf_filter_dg_id_text("".into());
         let previous_state = clear_state.borrow().clone();
         {
             let mut state = clear_state.borrow_mut();
@@ -327,9 +383,19 @@ pub(crate) fn connect_ysf_filter_handlers(
         }
         match refresh_qso_list(&ui, &clear_repository, &clear_state) {
             Ok(()) => {
-                ui.set_filters_applied(false);
+                // Fields are cleared only after the unfiltered view
+                // is actually on screen; on failure they keep the
+                // values of the filter still in effect.
+                clear_ysf_filter_fields(&ui);
                 ui.set_filters_expanded(false);
-                set_status(&ui, "YSF/C4FM filters cleared", STATUS_INFO);
+                set_status(
+                    &ui,
+                    format!(
+                        "YSF/C4FM filters cleared — current results: {}",
+                        clear_state.borrow().query.describe()
+                    ),
+                    STATUS_INFO,
+                );
             }
             Err(error) => {
                 *clear_state.borrow_mut() = previous_state;
@@ -347,6 +413,18 @@ fn parse_optional_dg_id(input: &str) -> Result<Option<u8>, Box<dyn Error>> {
         Ok(value @ 0..=99) => Ok(Some(value)),
         _ => Err("DG-ID filter must be between 0 and 99".into()),
     }
+}
+
+fn clear_dstar_filter_fields(ui: &MainWindow) {
+    ui.set_dstar_filter_reflector_text("".into());
+    ui.set_dstar_filter_module_text("".into());
+    ui.set_dstar_filter_rpt1_text("".into());
+}
+
+fn clear_ysf_filter_fields(ui: &MainWindow) {
+    ui.set_ysf_filter_room_text("".into());
+    ui.set_ysf_filter_node_text("".into());
+    ui.set_ysf_filter_dg_id_text("".into());
 }
 
 fn clear_ft8_filter_fields(ui: &MainWindow) {
