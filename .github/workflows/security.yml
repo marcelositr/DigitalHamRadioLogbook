@@ -9,6 +9,9 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - fuzz/Cargo.toml
+      - fuzz/Cargo.lock
+      - scripts/audit-gate.py
       - rust-toolchain.toml
       - .github/workflows/security.yml
   pull_request:
@@ -16,6 +19,9 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - fuzz/Cargo.toml
+      - fuzz/Cargo.lock
+      - scripts/audit-gate.py
       - rust-toolchain.toml
       - .github/workflows/security.yml
 
@@ -37,55 +43,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable action, pinned 2026-08-29
+        with:
+          toolchain: 1.98.0
+
       - name: Install pinned cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
 
-      - name: Audit Cargo.lock
+      - name: Test the audit gate itself
+        run: python3 -m unittest scripts.test_audit_gate
+
+      - name: Audit root and fuzz lockfiles (hard floor)
         shell: bash
         run: |
           set -euo pipefail
-
-          # cargo-audit can report informational advisories (for example,
-          # unmaintained transitive crates) alongside actual vulnerabilities.
-          # Capture JSON so the gate can distinguish those cases explicitly.
-          cargo audit --json --file Cargo.lock > audit.json || true
-
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          report_path = Path("audit.json")
-          if not report_path.exists() or report_path.stat().st_size == 0:
-              raise SystemExit("cargo-audit did not produce a report")
-
-          report = json.loads(report_path.read_text(encoding="utf-8"))
-          vulnerabilities = report.get("vulnerabilities", {})
-          vulnerability_count = int(vulnerabilities.get("count", 0))
-          warnings = report.get("warnings", {}) or {}
-
-          warning_entries = []
-          for kind, entries in warnings.items():
-              for entry in entries or []:
-                  package = entry.get("package", {})
-                  advisory = entry.get("advisory", {})
-                  warning_entries.append(
-                      f"{kind}: {package.get('name', '?')} {package.get('version', '?')} "
-                      f"({advisory.get('id', 'unknown advisory')})"
-                  )
-
-          print(f"RustSec vulnerabilities: {vulnerability_count}")
-          print(f"RustSec informational warnings: {len(warning_entries)}")
-          for warning in warning_entries:
-              print(f"warning: {warning}")
-
-          if vulnerability_count:
-              for item in vulnerabilities.get("list", []) or []:
-                  advisory = item.get("advisory", {})
-                  package = item.get("package", {})
-                  print(
-                      "vulnerability: "
-                      f"{advisory.get('id', 'unknown')} "
-                      f"{package.get('name', '?')} {package.get('version', '?')}"
-                  )
-              raise SystemExit("RustSec found one or more vulnerabilities")
-          PY
+          # Hard floor: vulnerabilities, unsound and yanked fail the gate;
+          # unmaintained advisories are reported (issue #10), never hidden.
+          cargo audit --json --file Cargo.lock > audit-root.json || true
+          cargo audit --json --file fuzz/Cargo.lock > audit-fuzz.json || true
+          python3 scripts/audit-gate.py audit-root.json audit-fuzz.json

@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: read
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release-candidate-${{ github.ref }}
@@ -24,6 +26,8 @@ jobs:
     name: Build exact Linux release candidate
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    environment: release
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Check out exact ref
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -31,10 +35,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Rust and Linux dependencies
+      - name: Set up Rust and Linux dependencies (no build cache in release)
         uses: ./.github/actions/setup-rust-linux
         with:
           cache-key: release
+          cache: "false"
 
       - name: Validate requested version and release notes
         env:
@@ -47,9 +52,11 @@ jobs:
             printf 'Requested version %s does not match Cargo.toml version %s\n' "$EXPECTED_VERSION" "$actual_version" >&2
             exit 1
           }
-          base_version=${actual_version%%-*}
-          test -f "docs/releases/notes/RELEASE-NOTES-v${base_version}.md" || {
-            printf 'Missing release notes for %s\n' "$base_version" >&2
+          # Exact-version notes: 0.11.0-rc.3 -> RELEASE-NOTES-v0.11.0-RC3.md,
+          # never the stable draft of the base version.
+          notes_version=$(printf '%s' "$actual_version" | sed 's/-rc\./-RC/')
+          test -f "docs/releases/notes/RELEASE-NOTES-v${notes_version}.md" || {
+            printf 'Missing exact release notes for %s\n' "$actual_version" >&2
             exit 1
           }
           printf 'Release candidate version: %s\n' "$actual_version"
@@ -190,6 +197,18 @@ jobs:
               | LC_ALL=C sort \
               | xargs sha256sum > SHA256SUMS
           )
+
+      - name: Generate SBOM
+        run: |
+          set -euo pipefail
+          cargo install cargo-sbom --version 0.10.0 --locked
+          cargo sbom > dist/SBOM.spdx.json
+          (cd dist && sha256sum SBOM.spdx.json >> SHA256SUMS)
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: "dist/*"
 
       - name: Upload release candidate artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
