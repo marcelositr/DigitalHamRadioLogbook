@@ -19,6 +19,9 @@ export component ToolsPage inherits ScrollView {
     in-out property <string> database-report-title;
     in-out property <string> database-report-text;
     in-out property <int> database-report-kind;
+    in-out property <int> adif-preview-future;
+    in-out property <bool> busy;
+    in-out property <string> busy-label;
 
     callback backup-database();
     callback check-data-health();
@@ -33,6 +36,7 @@ export component ToolsPage inherits ScrollView {
     callback preview-adif();
     callback verify-backup();
     callback restore-backup();
+    callback cancel-background-job();
 
     vertical-stretch: 1;
 
@@ -54,6 +58,20 @@ export component ToolsPage inherits ScrollView {
             }
         }
 
+        if root.busy : HorizontalBox {
+            Text {
+                text: root.busy-label + " in progress…";
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                font-weight: 600;
+            }
+
+            Button {
+                text: "Cancel";
+                clicked => { root.cancel-background-job(); }
+            }
+        }
+
         GroupBox {
             title: "ADIF import and export";
             vertical-stretch: 0;
@@ -69,6 +87,7 @@ export component ToolsPage inherits ScrollView {
 
                 HorizontalBox {
                     LineEdit {
+                        enabled: !root.busy;
                         accessible-label: "ADIF import or export path";
                         text <=> root.adif-path-text;
                         placeholder-text: "/path/to/logbook.adi";
@@ -78,6 +97,7 @@ export component ToolsPage inherits ScrollView {
 
                     Button {
                         text: "Select import";
+                        enabled: !root.busy;
                         clicked => {
                             root.invalidate-adif-preview();
                             root.choose-adif-import();
@@ -86,6 +106,7 @@ export component ToolsPage inherits ScrollView {
 
                     Button {
                         text: "Select export";
+                        enabled: !root.busy;
                         clicked => {
                             root.invalidate-adif-preview();
                             root.choose-adif-export();
@@ -104,16 +125,19 @@ export component ToolsPage inherits ScrollView {
 
                     Button {
                         text: "Preview import";
+                        enabled: !root.busy;
                         clicked => { root.preview-adif(); }
                     }
 
                     Button {
                         text: "Export all QSOs";
+                        enabled: !root.busy;
                         clicked => { root.export-adif(); }
                     }
 
                     Button {
                         text: "Export current results";
+                        enabled: !root.busy;
                         primary: true;
                         clicked => { root.export-current-adif(); }
                     }
@@ -174,6 +198,12 @@ export component ToolsPage inherits ScrollView {
                         Text { text: root.adif-preview-date-range; wrap: word-wrap; }
                     }
 
+                    if root.adif-preview-future > 0 : Text {
+                        text: "Warning: " + root.adif-preview-future + " QSO(s) are dated in the future. Check the file's dates and clock before importing.";
+                        wrap: word-wrap;
+                        font-weight: 600;
+                    }
+
                     Text {
                         text: "Duplicate rule: same normalized callsign + start UTC + frequency + mode. Existing QSOs and later repetitions in the same file are skipped.";
                         wrap: word-wrap;
@@ -203,13 +233,14 @@ export component ToolsPage inherits ScrollView {
 
                         Button {
                             text: "Cancel";
+                            enabled: !root.busy;
                             clicked => { root.cancel-adif-import(); }
                         }
 
                         Button {
                             text: "Import " + root.adif-preview-new + " QSO(s)";
                             primary: true;
-                            enabled: root.adif-preview-new > 0;
+                            enabled: root.adif-preview-new > 0 && !root.busy;
                             clicked => { root.confirm-adif-import(); }
                         }
                     }
@@ -231,6 +262,7 @@ export component ToolsPage inherits ScrollView {
 
                 Button {
                     text: "Check data health";
+                    enabled: !root.busy;
                     primary: true;
                     clicked => { root.check-data-health(); }
                 }
@@ -263,6 +295,7 @@ export component ToolsPage inherits ScrollView {
 
                 HorizontalBox {
                     LineEdit {
+                        enabled: !root.busy;
                         accessible-label: "Database backup destination";
                         text <=> root.backup-path-text;
                         placeholder-text: "/path/to/logbook-backup.sqlite3";
@@ -271,11 +304,13 @@ export component ToolsPage inherits ScrollView {
 
                     Button {
                         text: "Select destination";
+                        enabled: !root.busy;
                         clicked => { root.choose-backup-destination(); }
                     }
 
                     Button {
                         text: "Create backup";
+                        enabled: !root.busy;
                         primary: true;
                         clicked => { root.backup-database(); }
                     }
@@ -286,11 +321,13 @@ export component ToolsPage inherits ScrollView {
 
                     Button {
                         text: "Verify existing backup";
+                        enabled: !root.busy;
                         clicked => { root.verify-backup(); }
                     }
 
                     Button {
                         text: "Restore backup…";
+                        enabled: !root.busy;
                         clicked => { root.restore-backup(); }
                     }
                 }

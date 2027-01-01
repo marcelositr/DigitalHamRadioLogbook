@@ -123,15 +123,18 @@ pub(crate) fn connect_external_link_handlers(
         );
     });
 
+    // Lookups use the URL currently in the settings field, not only the
+    // saved one, so an edited-but-unsaved template can be tried — and
+    // the status line names the host that is about to open (finding 36).
     let weak_ui = ui.as_weak();
-    let app_config_for_callsign = Rc::clone(app_config);
     ui.on_open_callsign_lookup(move |callsign| {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
+        let template = ui.get_callsign_url_text();
         open_lookup(
             &ui,
-            &app_config_for_callsign.borrow().external_links.callsign_url,
+            template.as_str(),
             "{callsign}",
             callsign.as_str(),
             "callsign",
@@ -139,18 +142,12 @@ pub(crate) fn connect_external_link_handlers(
     });
 
     let weak_ui = ui.as_weak();
-    let app_config_for_grid = Rc::clone(app_config);
     ui.on_open_grid_lookup(move |grid| {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        open_lookup(
-            &ui,
-            &app_config_for_grid.borrow().external_links.grid_url,
-            "{grid}",
-            grid.as_str(),
-            "grid",
-        );
+        let template = ui.get_grid_url_text();
+        open_lookup(&ui, template.as_str(), "{grid}", grid.as_str(), "grid");
     });
 }
 
@@ -161,15 +158,17 @@ fn open_lookup(
     value: &str,
     label: &str,
 ) {
-    let result = (|| -> Result<(), Box<dyn Error>> {
+    let template = template.trim();
+    let result = (|| -> Result<String, Box<dyn Error>> {
+        let host = config::url_template_host(template, placeholder)?;
         let url = expand_url_template(template, placeholder, value)?;
         webbrowser::open(&url)?;
-        Ok(())
+        Ok(host)
     })();
     match result {
-        Ok(()) => set_status(
+        Ok(host) => set_status(
             ui,
-            format!("Opening {label} lookup in the default browser"),
+            format!("Opening {label} lookup on {host} in the default browser"),
             STATUS_INFO,
         ),
         Err(error) => set_status(

@@ -37,6 +37,7 @@ pub(crate) mod qso_editor;
 pub(crate) mod qso_list;
 pub(crate) mod settings_close;
 pub(crate) mod status;
+pub(crate) mod worker;
 
 use datetime_frequency::{
     current_utc_timestamp, format_frequency, format_frequency_input, format_utc_datetime,

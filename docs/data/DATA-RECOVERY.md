@@ -41,7 +41,11 @@ read-only for consultation and export.
 
 A backup is reported as successful only after a temporary snapshot passes SQLite integrity, foreign-key, supported-version, required-table and required-index checks in read-only mode, receives private permissions and is synchronized to storage. It is then published without overwriting an existing destination. A failed validation removes the temporary snapshot and leaves the final destination absent.
 
-Configuration and ADIF exports use a temporary file in the destination directory, synchronize it, and then publish it by rename. Existing ADIF/export destinations are never overwritten.
+Configuration and ADIF exports use a temporary file in the destination directory, synchronize it, and then publish it by rename. Existing ADIF/export destinations are never overwritten. Saving configuration follows a `config.toml` symlink to its target (a dotfiles link stays a link) and preserves keys written by a newer version. A corrupt `config.toml` no longer aborts startup: it is quarantined next to the original as `config.toml.corrupt-<timestamp>`, the application starts with defaults and shows a warning naming the quarantined file.
+
+If startup fails (database, configuration location, second instance), an error window shows what happened, the path involved and what to do, instead of the process dying silently when launched from an icon. Details are also logged to `application.log` next to the database (rotated at 1 MiB to `application.log.1`; minimum level via `DHRL_LOG_LEVEL=error|warn|info|debug`).
+
+Heavy Tools operations (ADIF preview/import/export, backup, health check, backup verification and restore) run in the background: the window stays responsive, the buttons are disabled while a job runs, and **Cancel** stops a job before its point of no return. An operation that already committed or published its file always reports its real outcome.
 
 ## Check health and verify a backup
 

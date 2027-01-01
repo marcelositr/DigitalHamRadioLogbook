@@ -18,6 +18,125 @@ pub(crate) struct LogbookViewState {
 }
 
 impl LogbookQuery {
+    /// Index of the specialized filter kind (0 = general search), as
+    /// used by the `active-filter` UI property. This is the *applied*
+    /// filter, never the filter panel tab the user is browsing.
+    pub(crate) fn filter_kind(&self) -> i32 {
+        match self {
+            Self::General(_) => 0,
+            Self::Dmr(_) => 1,
+            Self::Ft8(_) => 2,
+            Self::Dstar(_) => 3,
+            Self::Ysf(_) => 4,
+        }
+    }
+
+    /// Human-readable label of the effective query (audit finding 32):
+    /// exactly the set "Export current results" exports, as opposed to
+    /// search text or a filter tab that was typed/selected but never
+    /// applied. Shown in the status line after every successful
+    /// search/filter/clear; the export handler in `app::adif` should
+    /// include it in its own status message too.
+    pub(crate) fn describe(&self) -> String {
+        fn criteria(parts: Vec<String>) -> String {
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", parts.join(", "))
+            }
+        }
+        match self {
+            Self::General(query) if query.trim().is_empty() => "all QSOs".to_owned(),
+            Self::General(query) => format!("search \"{}\"", query.trim()),
+            Self::Dmr(filter) => {
+                let mut parts = Vec::new();
+                if let Some(id) = filter.dmr_id {
+                    parts.push(format!("DMR ID {id}"));
+                }
+                if let Some(talkgroup) = filter.talkgroup {
+                    parts.push(format!("talkgroup {talkgroup}"));
+                }
+                if let Some(network) = &filter.network {
+                    parts.push(format!("network {network}"));
+                }
+                if let Some(repeater) = &filter.repeater {
+                    parts.push(format!("repeater {repeater}"));
+                }
+                if let Some(hotspot) = &filter.hotspot {
+                    parts.push(format!("hotspot {hotspot}"));
+                }
+                if let Some(timeslot) = filter.timeslot {
+                    parts.push(format!("timeslot {timeslot}"));
+                }
+                if parts.is_empty() {
+                    "all DMR QSOs".to_owned()
+                } else {
+                    format!("DMR filter{}", criteria(parts))
+                }
+            }
+            Self::Ft8(filter) => {
+                let mut parts = Vec::new();
+                if let Some(callsign) = &filter.callsign {
+                    parts.push(format!("callsign {callsign}"));
+                }
+                if let Some(grid) = &filter.grid {
+                    parts.push(format!("grid {grid}"));
+                }
+                if let Some(band) = &filter.band {
+                    parts.push(format!("band {band}"));
+                }
+                if let Some(minimum) = filter.minimum_snr_received_db {
+                    parts.push(format!("SNR >= {minimum} dB"));
+                }
+                if let Some(maximum) = filter.maximum_snr_received_db {
+                    parts.push(format!("SNR <= {maximum} dB"));
+                }
+                if filter.start_utc.is_some() || filter.end_utc.is_some() {
+                    parts.push("date range".to_owned());
+                }
+                if parts.is_empty() {
+                    "all FT8 QSOs".to_owned()
+                } else {
+                    format!("FT8 filter{}", criteria(parts))
+                }
+            }
+            Self::Dstar(filter) => {
+                let mut parts = Vec::new();
+                if let Some(reflector) = &filter.reflector {
+                    parts.push(format!("reflector {reflector}"));
+                }
+                if let Some(module) = &filter.module {
+                    parts.push(format!("module {module}"));
+                }
+                if let Some(rpt1) = &filter.rpt1 {
+                    parts.push(format!("RPT1 {rpt1}"));
+                }
+                if parts.is_empty() {
+                    "all D-STAR QSOs".to_owned()
+                } else {
+                    format!("D-STAR filter{}", criteria(parts))
+                }
+            }
+            Self::Ysf(filter) => {
+                let mut parts = Vec::new();
+                if let Some(room) = &filter.room {
+                    parts.push(format!("room {room}"));
+                }
+                if let Some(node) = &filter.wires_x_node {
+                    parts.push(format!("WIRES-X node {node}"));
+                }
+                if let Some(dg_id) = filter.dg_id {
+                    parts.push(format!("DG-ID {dg_id}"));
+                }
+                if parts.is_empty() {
+                    "all YSF/C4FM QSOs".to_owned()
+                } else {
+                    format!("YSF/C4FM filter{}", criteria(parts))
+                }
+            }
+        }
+    }
+
     pub(crate) fn selection(&self) -> QsoSelection {
         match self {
             Self::General(query) if query.trim().is_empty() => QsoSelection::All,
@@ -41,6 +160,32 @@ impl Default for LogbookViewState {
 
 pub(crate) type SharedLogbookViewState = Rc<RefCell<LogbookViewState>>;
 
+thread_local! {
+    /// `updated_at_utc` of each QSO row as last displayed in the
+    /// logbook list (audit finding 18). The editor opens a record from
+    /// a displayed row, so this is the version the user actually saw;
+    /// the save path passes it to the repository's optimistic update
+    /// and a record changed since then conflicts instead of being
+    /// overwritten.
+    ///
+    /// This registry is a bridge: `QsoRow` and the `MainWindow`
+    /// properties carry no `updated_at`, and those files are outside
+    /// this change. The clean wiring is an `updated-at` field on
+    /// `QsoRow` plus an `editing-updated-at` property bound through
+    /// `ui/main.slint` and set by the Edit button, after which this
+    /// registry can be deleted. Single UI thread + single instance
+    /// make the thread-local safe; it is replaced wholesale on every
+    /// successful refresh, so it never outlives the displayed page.
+    static DISPLAYED_UPDATED_AT: RefCell<std::collections::HashMap<i64, i64>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Version (`updated_at_utc`) of `id` as last displayed, if the record
+/// is on the currently displayed page.
+pub(crate) fn displayed_updated_at(id: i64) -> Option<i64> {
+    DISPLAYED_UPDATED_AT.with(|versions| versions.borrow().get(&id).copied())
+}
+
 pub(crate) fn connect_search_handler(
     ui: &MainWindow,
     repository: &Rc<QsoRepository>,
@@ -51,6 +196,11 @@ pub(crate) fn connect_search_handler(
     let state = Rc::clone(state);
     ui.on_search_qso(move |query| {
         let Some(ui) = weak_ui.upgrade() else { return };
+        // Finding 32: nothing in the UI (applied-filter banner, search
+        // field) is mutated before the refresh succeeds. The Slint
+        // side only forwards the query; on failure the previous query
+        // is restored and the banner/fields keep describing the view
+        // that is actually on screen.
         let previous_state = state.borrow().clone();
         {
             let mut state = state.borrow_mut();
@@ -58,8 +208,31 @@ pub(crate) fn connect_search_handler(
             state.offset = 0;
         }
         match refresh_qso_list(&ui, &repository, &state) {
-            Ok(()) => set_status(&ui, "Search completed", STATUS_INFO),
+            Ok(()) => {
+                // An empty query is the Clear button (or an empty
+                // search): only now clear the field. A real query
+                // stays as typed, and refresh_qso_list has already
+                // synced the applied-filter banner to "no filter".
+                if query.trim().is_empty() {
+                    ui.set_search_text("".into());
+                }
+                set_status(
+                    &ui,
+                    format!(
+                        "Current results: {} (what \"Export current results\" exports)",
+                        state.borrow().query.describe()
+                    ),
+                    STATUS_INFO,
+                );
+            }
             Err(error) => {
+                // Restore the field to the query still in effect when
+                // there is one; with a specialized filter in effect
+                // the typed text stays, the banner keeps naming the
+                // filter, and the error explains the mismatch.
+                if let LogbookQuery::General(previous_query) = &previous_state.query {
+                    ui.set_search_text(previous_query.clone().into());
+                }
                 *state.borrow_mut() = previous_state;
                 set_status(&ui, format!("Could not search QSOs: {error}"), STATUS_ERROR);
             }
@@ -184,7 +357,15 @@ pub(crate) fn refresh_qso_list(
         page = search_page(repository, &query, valid_offset)?;
     }
     state.borrow_mut().offset = page.offset;
-    refresh_page(ui, page)
+    refresh_page(ui, page)?;
+    // Finding 32: the applied-filter banner is derived from the
+    // effective query, and only after the refresh that proves it.
+    // Callers must not pre-mutate `active-filter`/`filters-applied`
+    // in Slint before the callback: on a failed refresh this sync
+    // never runs and the banner keeps describing the previous view.
+    ui.set_active_filter(query.filter_kind());
+    ui.set_filters_applied(query.filter_kind() != 0);
+    Ok(())
 }
 
 fn search_page(
@@ -225,6 +406,12 @@ fn refresh_page(ui: &MainWindow, page: QsoPage) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn refresh_rows(ui: &MainWindow, items: Vec<QsoListItem>) -> Result<(), Box<dyn Error>> {
+    DISPLAYED_UPDATED_AT.with(|versions| {
+        *versions.borrow_mut() = items
+            .iter()
+            .map(|item| (item.qso.id, item.qso.updated_at_utc))
+            .collect();
+    });
     let rows = items
         .into_iter()
         .map(|item| {
@@ -511,6 +698,44 @@ mod tests {
     fn saturates_values_for_slint_ints() {
         assert_eq!(saturating_i32(42), 42);
         assert_eq!(saturating_i32(usize::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn describes_the_effective_query_for_export_labelling() {
+        // Finding 32: the label names the applied query, including the
+        // criteria, never unapplied search text or panel tabs.
+        assert_eq!(LogbookQuery::General(String::new()).describe(), "all QSOs");
+        assert_eq!(
+            LogbookQuery::General(" py2 ".into()).describe(),
+            "search \"py2\""
+        );
+        assert_eq!(
+            LogbookQuery::Dmr(DmrFilter::default()).describe(),
+            "all DMR QSOs"
+        );
+        assert_eq!(
+            LogbookQuery::Dmr(DmrFilter {
+                talkgroup: Some(724),
+                timeslot: Some(2),
+                ..Default::default()
+            })
+            .describe(),
+            "DMR filter (talkgroup 724, timeslot 2)"
+        );
+        assert_eq!(
+            LogbookQuery::Ft8(Ft8Filter {
+                band: Some("20m".into()),
+                minimum_snr_received_db: Some(-18),
+                ..Default::default()
+            })
+            .describe(),
+            "FT8 filter (band 20m, SNR >= -18 dB)"
+        );
+        assert_eq!(LogbookQuery::General(String::new()).filter_kind(), 0);
+        assert_eq!(LogbookQuery::Dmr(DmrFilter::default()).filter_kind(), 1);
+        assert_eq!(LogbookQuery::Ft8(Ft8Filter::default()).filter_kind(), 2);
+        assert_eq!(LogbookQuery::Dstar(DstarFilter::default()).filter_kind(), 3);
+        assert_eq!(LogbookQuery::Ysf(YsfFilter::default()).filter_kind(), 4);
     }
 
     #[test]

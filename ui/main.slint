@@ -114,6 +114,10 @@ export component MainWindow inherits Window {
     in-out property <string> adif-preview-bands;
     in-out property <string> adif-preview-date-range;
     in-out property <string> adif-preview-invalid-details;
+    in-out property <int> adif-preview-future;
+    // Background Tools job (ADIF/backup/health) currently running.
+    in-out property <bool> tools-busy: false;
+    in-out property <string> tools-busy-label;
     in-out property <bool> discard-editor-visible: false;
     in-out property <bool> duplicate-warning-visible: false;
     in-out property <string> duplicate-warning-text;
@@ -148,6 +152,10 @@ export component MainWindow inherits Window {
     callback open-callsign-lookup(string);
     callback open-grid-lookup(string);
     callback preview-adif();
+    // Internal: background ADIF job results are applied through these.
+    callback adif-preview-finished();
+    callback adif-import-finished();
+    callback cancel-background-job();
     callback confirm-adif-import();
     callback cancel-adif-import();
     callback invalidate-adif-preview();
@@ -452,6 +460,9 @@ export component MainWindow inherits Window {
                     adif-preview-bands <=> root.adif-preview-bands;
                     adif-preview-date-range <=> root.adif-preview-date-range;
                     adif-preview-invalid-details <=> root.adif-preview-invalid-details;
+                    adif-preview-future <=> root.adif-preview-future;
+                    busy <=> root.tools-busy;
+                    busy-label <=> root.tools-busy-label;
                     adif-preview-new <=> root.adif-preview-new;
                     adif-preview-total <=> root.adif-preview-total;
                     adif-preview-visible <=> root.adif-preview-visible;
@@ -473,6 +484,7 @@ export component MainWindow inherits Window {
                     export-current-adif => { root.export-current-adif(); }
                     invalidate-adif-preview => { root.invalidate-adif-preview(); }
                     preview-adif => { root.preview-adif(); }
+                    cancel-background-job => { root.cancel-background-job(); }
                 }
 
                 if root.active-page == 3 : SettingsPage {

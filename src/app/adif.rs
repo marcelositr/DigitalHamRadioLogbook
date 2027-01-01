@@ -1,143 +1,278 @@
 use std::io::Read;
 
 use digital_ham_radio_logbook::adif::{
-    export_with_report, parse_bytes, ParsedAdif, MAX_ADIF_INPUT_BYTES, MAX_ADIF_RECORDS,
+    export_with_report, parse_bytes, record_to_domain, ParsedAdif, MAX_ADIF_INPUT_BYTES,
+    MAX_ADIF_RECORDS,
 };
+use digital_ham_radio_logbook::domain::is_future_datetime;
 
+use super::worker::{already_running_status, is_cancellation, JobKind, Mailbox, Worker};
 use super::*;
 
+/// ADIF handlers. Preview/import/export run on the background worker
+/// (finding 16) with a repository connection opened inside the worker
+/// from `database_path`; the UI thread's repository is only used for the
+/// post-import list refresh. Results that must touch `Rc` UI state (the
+/// pending plan, the logbook view state) arrive through a [`Mailbox`]
+/// plus the `adif-*-finished` callbacks, because the delivery closure
+/// crossing `invoke_from_event_loop` has to be `Send`.
 pub(crate) fn connect_adif_handlers(
     ui: &MainWindow,
     repository: &Rc<QsoRepository>,
     pending_plan: &Rc<RefCell<Option<AdifImportPlan>>>,
     state: &SharedLogbookViewState,
+    database_path: PathBuf,
+    worker: &Worker,
 ) {
+    // --- Preview -------------------------------------------------------
+    let preview_mailbox = Mailbox::<Result<AdifPreviewOutcome, String>>::new();
+    {
+        let weak_ui = ui.as_weak();
+        let preview_plan = Rc::clone(pending_plan);
+        let mailbox = preview_mailbox.clone();
+        ui.on_adif_preview_finished(move || {
+            let Some(ui) = weak_ui.upgrade() else {
+                return;
+            };
+            let Some(result) = mailbox.take() else {
+                return;
+            };
+            match result {
+                Ok(outcome) => {
+                    ui.set_adif_preview_total(saturating_i32(outcome.total));
+                    ui.set_adif_preview_new(saturating_i32(outcome.new_qsos));
+                    ui.set_adif_preview_duplicates(saturating_i32(outcome.duplicates));
+                    ui.set_adif_preview_invalid(saturating_i32(outcome.invalid));
+                    ui.set_adif_preview_future(saturating_i32(outcome.future_qsos));
+                    ui.set_adif_preview_modes(outcome.modes.into());
+                    ui.set_adif_preview_bands(outcome.bands.into());
+                    ui.set_adif_preview_date_range(outcome.date_range.into());
+                    ui.set_adif_preview_invalid_details(outcome.invalid_details.into());
+                    ui.set_adif_preview_visible(true);
+                    *preview_plan.borrow_mut() = Some(outcome.plan);
+                    set_status(&ui, outcome.status_message, outcome.status_kind);
+                }
+                Err(message) => {
+                    *preview_plan.borrow_mut() = None;
+                    ui.set_adif_preview_visible(false);
+                    set_status(&ui, message, STATUS_ERROR);
+                }
+            }
+        });
+    }
+
     let weak_ui = ui.as_weak();
-    let preview_repository = Rc::clone(repository);
     let preview_plan = Rc::clone(pending_plan);
+    let preview_worker = worker.clone();
+    let preview_database_path = database_path.clone();
     ui.on_preview_adif(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        let result = (|| -> Result<(AdifImportPlan, Vec<String>), Box<dyn Error>> {
-            let path_text = ui.get_adif_path_text();
-            let path = required_adif_path(path_text.as_str())?;
-            let parsed = read_adif_file(path)?;
-            if parsed.document.records.is_empty() {
-                // An empty/header-only file is signaled, not previewed as
-                // a successful "0 QSOs" import (finding 24).
-                return Err(
-                    "ADIF file contains no QSO records (empty or header-only file); \
-                     nothing to import"
-                        .into(),
-                );
-            }
-            let plan = preview_repository.prepare_adif_import(&parsed.document)?;
-            Ok((plan, parsed.warnings))
-        })();
-        match result {
-            Ok((plan, warnings)) => {
-                let preview = plan.preview();
-                let modes = format_distribution(&preview.modes);
-                let bands = format_distribution(&preview.bands);
-                let date_range = match (preview.earliest_utc, preview.latest_utc) {
-                    (Some(earliest), Some(latest)) => format!(
-                        "{}  →  {}",
-                        format_utc_datetime(earliest).unwrap_or_else(|_| earliest.to_string()),
-                        format_utc_datetime(latest).unwrap_or_else(|_| latest.to_string())
-                    ),
-                    _ => "No valid dates".to_owned(),
-                };
-                let invalid_details = if preview.invalid_details.is_empty() {
-                    "No invalid records".to_owned()
-                } else {
-                    preview.invalid_details.join("\n")
-                };
-                ui.set_adif_preview_total(saturating_i32(preview.total));
-                ui.set_adif_preview_new(saturating_i32(preview.new_qsos));
-                ui.set_adif_preview_duplicates(saturating_i32(preview.duplicates));
-                ui.set_adif_preview_invalid(saturating_i32(preview.invalid));
-                ui.set_adif_preview_modes(modes.into());
-                ui.set_adif_preview_bands(bands.into());
-                ui.set_adif_preview_date_range(date_range.into());
-                ui.set_adif_preview_invalid_details(invalid_details.into());
-                ui.set_adif_preview_visible(true);
-                *preview_plan.borrow_mut() = Some(plan);
-                if warnings.is_empty() {
-                    set_status(
-                        &ui,
-                        "ADIF preview ready; review before importing",
-                        STATUS_INFO,
-                    );
-                } else {
-                    set_status(
-                        &ui,
-                        format!(
-                            "ADIF preview ready; review before importing. Warning: {}",
-                            warnings.join("; ")
-                        ),
-                        STATUS_WARNING,
-                    );
-                }
-            }
+        let path = match required_adif_path(ui.get_adif_path_text().as_str()) {
+            Ok(path) => path.to_path_buf(),
             Err(error) => {
-                *preview_plan.borrow_mut() = None;
-                ui.set_adif_preview_visible(false);
-                logging::error(&format!("ADIF preview failed: {error}"));
                 set_status(
                     &ui,
                     actionable_error("Could not preview ADIF", error.as_ref()),
                     STATUS_ERROR,
                 );
+                return;
             }
+        };
+        let mailbox = preview_mailbox.clone();
+        let database_path = preview_database_path.clone();
+        let started = preview_worker.spawn(
+            &ui,
+            JobKind::AdifPreview,
+            "ADIF preview",
+            move |token| {
+                let result = (|| -> Result<AdifPreviewOutcome, Box<dyn Error>> {
+                    token.check()?;
+                    let parsed = read_adif_file(&path)?;
+                    if parsed.document.records.is_empty() {
+                        // An empty/header-only file is signaled, not
+                        // previewed as a successful "0 QSOs" import
+                        // (finding 24).
+                        return Err(
+                            "ADIF file contains no QSO records (empty or header-only file); \
+                             nothing to import"
+                                .into(),
+                        );
+                    }
+                    token.check()?;
+                    let repository = QsoRepository::open(&database_path)?;
+                    let plan = repository.prepare_adif_import(&parsed.document)?;
+                    token.check()?;
+                    Ok(preview_outcome(plan, &parsed))
+                })();
+                result.map_err(|error| {
+                    logging::error(&format!("ADIF preview failed: {error}"));
+                    actionable_error("Could not preview ADIF", error.as_ref())
+                })
+            },
+            move |ui, result| {
+                mailbox.put(result);
+                ui.invoke_adif_preview_finished();
+            },
+        );
+        if started {
+            // The old preview (if any) no longer matches what is being
+            // previewed; it must not stay importable meanwhile.
+            *preview_plan.borrow_mut() = None;
+            ui.set_adif_preview_visible(false);
+            set_status(&ui, "Previewing ADIF file…", STATUS_INFO);
+        } else {
+            already_running_status(&ui, &preview_worker);
         }
     });
 
+    // --- Import --------------------------------------------------------
+    let import_mailbox = Mailbox::<Result<AdifImportReport, ImportFailure>>::new();
+    {
+        let weak_ui = ui.as_weak();
+        let import_repository = Rc::clone(repository);
+        let import_state = Rc::clone(state);
+        let mailbox = import_mailbox.clone();
+        ui.on_adif_import_finished(move || {
+            let Some(ui) = weak_ui.upgrade() else {
+                return;
+            };
+            let Some(result) = mailbox.take() else {
+                return;
+            };
+            ui.set_adif_preview_visible(false);
+            match result {
+                Ok(report) => {
+                    // Finding 33: the import already committed on the
+                    // worker. A failed list refresh is a presentation
+                    // problem, not a failed import — report the success
+                    // with a warning instead of "Could not import".
+                    match refresh_qso_list(&ui, &import_repository, &import_state) {
+                        Ok(()) => set_status(
+                            &ui,
+                            format!(
+                                "Imported {} ADIF QSO(s); skipped {} duplicate(s)",
+                                report.imported, report.duplicates_skipped
+                            ),
+                            STATUS_SUCCESS,
+                        ),
+                        Err(error) => {
+                            logging::error(&format!(
+                                "ADIF import committed but logbook refresh failed: {error}"
+                            ));
+                            set_status(
+                                &ui,
+                                format!(
+                                    "Imported {} ADIF QSO(s); skipped {} duplicate(s), \
+                                     but the logbook list could not be refreshed ({error}). \
+                                     The imported QSOs are saved; search again or restart \
+                                     to see them.",
+                                    report.imported, report.duplicates_skipped
+                                ),
+                                STATUS_WARNING,
+                            );
+                        }
+                    }
+                }
+                Err(ImportFailure::Cancelled) => set_status(
+                    &ui,
+                    "ADIF import cancelled before it started; no changes made",
+                    STATUS_INFO,
+                ),
+                Err(ImportFailure::Failed(message)) => {
+                    set_status(&ui, message, STATUS_ERROR);
+                }
+            }
+        });
+    }
+
     let weak_ui = ui.as_weak();
-    let import_repository = Rc::clone(repository);
     let import_plan = Rc::clone(pending_plan);
-    let import_state = Rc::clone(state);
+    let import_worker = worker.clone();
+    let import_database_path = database_path.clone();
     ui.on_confirm_adif_import(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        let result = (|| -> Result<AdifImportReport, Box<dyn Error>> {
-            let plan = import_plan
-                .borrow_mut()
-                .take()
-                .ok_or("Preview the ADIF file before importing")?;
-            let report = import_repository.import_adif_plan(plan, current_utc_timestamp()?)?;
-            logging::info(&format!(
-                "ADIF import completed: {} imported, {} duplicate(s) skipped",
-                report.imported, report.duplicates_skipped
-            ));
-            refresh_qso_list(&ui, &import_repository, &import_state)?;
-            Ok(report)
-        })();
-        ui.set_adif_preview_visible(false);
-        match result {
-            Ok(report) => set_status(
+        if import_worker.is_busy() {
+            already_running_status(&ui, &import_worker);
+            return;
+        }
+        let Some(plan) = import_plan.borrow_mut().take() else {
+            set_status(
                 &ui,
-                format!(
-                    "Imported {} ADIF QSO(s); skipped {} duplicate(s)",
-                    report.imported, report.duplicates_skipped
-                ),
-                STATUS_SUCCESS,
-            ),
-            Err(error) => {
-                logging::error(&format!("ADIF import failed: {error}"));
-                set_status(
-                    &ui,
-                    actionable_error("Could not import ADIF", error.as_ref()),
-                    STATUS_ERROR,
-                );
-            }
+                "Preview the ADIF file before importing",
+                STATUS_WARNING,
+            );
+            return;
+        };
+        let mailbox = import_mailbox.clone();
+        let database_path = import_database_path.clone();
+        // Cancellation is cooperative only up to the import call: once
+        // `import_adif_plan` starts its transaction (snapshot +
+        // BEGIN IMMEDIATE + inserts + commit) it is not interrupted in
+        // the middle, and its outcome is always delivered.
+        let started = import_worker.spawn(
+            &ui,
+            JobKind::AdifImport,
+            "ADIF import",
+            move |token| {
+                let result = (|| -> Result<AdifImportReport, Box<dyn Error>> {
+                    token.check()?;
+                    let repository = QsoRepository::open(&database_path)?;
+                    token.check()?;
+                    let report = repository.import_adif_plan(plan, current_utc_timestamp()?)?;
+                    logging::info(&format!(
+                        "ADIF import completed: {} imported, {} duplicate(s) skipped",
+                        report.imported, report.duplicates_skipped
+                    ));
+                    Ok(report)
+                })();
+                result.map_err(|error| {
+                    if is_cancellation(error.as_ref()) {
+                        ImportFailure::Cancelled
+                    } else {
+                        logging::error(&format!("ADIF import failed: {error}"));
+                        ImportFailure::Failed(actionable_error(
+                            "Could not import ADIF",
+                            error.as_ref(),
+                        ))
+                    }
+                })
+            },
+            move |ui, result| {
+                mailbox.put(result);
+                ui.invoke_adif_import_finished();
+            },
+        );
+        if started {
+            set_status(&ui, "Importing ADIF QSOs…", STATUS_INFO);
+        } else {
+            // Another job grabbed the slot between the busy check and
+            // spawn; the plan was already taken, so say so plainly
+            // instead of pretending the import is queued.
+            already_running_status(&ui, &import_worker);
         }
     });
 
+    // --- Cancel / invalidate preview -----------------------------------
     let weak_ui = ui.as_weak();
     let cancel_plan = Rc::clone(pending_plan);
+    let cancel_worker = worker.clone();
     ui.on_cancel_adif_import(move || {
+        // While the import itself is running there is nothing to cancel
+        // here: the plan is already committed to the worker and its
+        // outcome will be reported. (The generic Cancel button requests
+        // cooperative cancellation; past the transaction start it has
+        // no effect by design.)
+        if cancel_worker.current_kind() == Some(JobKind::AdifImport) {
+            if let Some(ui) = weak_ui.upgrade() {
+                set_status(&ui, "ADIF import is already running", STATUS_INFO);
+            }
+            return;
+        }
+        cancel_worker.invalidate_if(JobKind::AdifPreview);
         *cancel_plan.borrow_mut() = None;
         if let Some(ui) = weak_ui.upgrade() {
             ui.set_adif_preview_visible(false);
@@ -147,75 +282,249 @@ pub(crate) fn connect_adif_handlers(
 
     let weak_ui = ui.as_weak();
     let invalidate_plan = Rc::clone(pending_plan);
+    let invalidate_worker = worker.clone();
     ui.on_invalidate_adif_preview(move || {
+        // Path edited / another file chosen: a preview still computing
+        // for the old path is stale and its result is discarded. An
+        // import already running is untouched.
+        invalidate_worker.invalidate_if(JobKind::AdifPreview);
         *invalidate_plan.borrow_mut() = None;
         if let Some(ui) = weak_ui.upgrade() {
             ui.set_adif_preview_visible(false);
         }
     });
 
+    // --- Export --------------------------------------------------------
     let weak_ui = ui.as_weak();
-    let export_repository = Rc::clone(repository);
+    let export_worker = worker.clone();
+    let export_database_path = database_path.clone();
     ui.on_export_adif(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        let result = (|| -> Result<AdifExportReport, Box<dyn Error>> {
-            let path_text = ui.get_adif_path_text();
-            let path = required_adif_path(path_text.as_str())?;
-            let document = export_repository.export_adif()?;
-            write_adif_document(path, document)
-        })();
-        match result {
-            Ok(report) => set_status(
-                &ui,
-                export_status_message(&report, false),
-                export_status_kind(&report),
-            ),
+        let path = match required_adif_path(ui.get_adif_path_text().as_str()) {
+            Ok(path) => path.to_path_buf(),
             Err(error) => {
-                logging::error(&format!("ADIF export failed: {error}"));
                 set_status(
                     &ui,
                     actionable_error("Could not export ADIF", error.as_ref()),
                     STATUS_ERROR,
                 );
+                return;
             }
+        };
+        let database_path = export_database_path.clone();
+        let started = export_worker.spawn(
+            &ui,
+            JobKind::AdifExport,
+            "ADIF export",
+            move |token| {
+                let result = (|| -> Result<AdifExportReport, Box<dyn Error>> {
+                    token.check()?;
+                    let repository = QsoRepository::open(&database_path)?;
+                    let document = repository.export_adif()?;
+                    // Last checkpoint before publishing the file.
+                    token.check()?;
+                    write_adif_document(&path, document)
+                })();
+                result.map_err(|error| export_failure(error, "Could not export ADIF"))
+            },
+            move |ui, result| deliver_export_result(ui, result, None),
+        );
+        if started {
+            set_status(&ui, "Exporting ADIF…", STATUS_INFO);
+        } else {
+            already_running_status(&ui, &export_worker);
         }
     });
 
     let weak_ui = ui.as_weak();
-    let filtered_repository = Rc::clone(repository);
+    let filtered_worker = worker.clone();
     let filtered_state = Rc::clone(state);
     ui.on_export_current_adif(move || {
         let Some(ui) = weak_ui.upgrade() else {
             return;
         };
-        let result = (|| -> Result<AdifExportReport, Box<dyn Error>> {
-            let path_text = ui.get_adif_path_text();
-            let path = required_adif_path(path_text.as_str())?;
-            let selection = filtered_state.borrow().query.selection();
-            let document = filtered_repository.export_adif_selection(&selection)?;
-            if document.records.is_empty() {
-                return Err("The current search or filter has no QSOs to export".into());
-            }
-            write_adif_document(path, document)
-        })();
-        match result {
-            Ok(report) => set_status(
-                &ui,
-                export_status_message(&report, true),
-                export_status_kind(&report),
-            ),
+        let path = match required_adif_path(ui.get_adif_path_text().as_str()) {
+            Ok(path) => path.to_path_buf(),
             Err(error) => {
-                logging::error(&format!("filtered ADIF export failed: {error}"));
                 set_status(
                     &ui,
                     actionable_error("Could not export current results", error.as_ref()),
                     STATUS_ERROR,
                 );
+                return;
             }
+        };
+        // Capture the selection on the UI thread; the worker only reads
+        // the database with it.
+        let selection = filtered_state.borrow().query.selection();
+        // Label the export with the effective query (finding 32), not
+        // with search text/filter tab that was never applied.
+        let query_label = filtered_state.borrow().query.describe();
+        let database_path = database_path.clone();
+        let started = filtered_worker.spawn(
+            &ui,
+            JobKind::AdifExport,
+            "ADIF export",
+            move |token| {
+                let result = (|| -> Result<AdifExportReport, Box<dyn Error>> {
+                    token.check()?;
+                    let repository = QsoRepository::open(&database_path)?;
+                    let document = repository.export_adif_selection(&selection)?;
+                    if document.records.is_empty() {
+                        return Err("The current search or filter has no QSOs to export".into());
+                    }
+                    token.check()?;
+                    write_adif_document(&path, document)
+                })();
+                result.map_err(|error| export_failure(error, "Could not export current results"))
+            },
+            move |ui, result| deliver_export_result(ui, result, Some(&query_label)),
+        );
+        if started {
+            set_status(&ui, "Exporting current results to ADIF…", STATUS_INFO);
+        } else {
+            already_running_status(&ui, &filtered_worker);
         }
     });
+}
+
+/// How an import job failed: cancelled before its transaction started
+/// (nothing was written), or a real error already formatted for the
+/// status line.
+enum ImportFailure {
+    Cancelled,
+    Failed(String),
+}
+
+/// How an export job failed, formatted for the status line.
+enum ExportFailure {
+    Cancelled,
+    Failed(String),
+}
+
+fn export_failure(error: Box<dyn Error>, context: &str) -> ExportFailure {
+    if is_cancellation(error.as_ref()) {
+        ExportFailure::Cancelled
+    } else {
+        logging::error(&format!("ADIF export failed: {error}"));
+        ExportFailure::Failed(actionable_error(context, error.as_ref()))
+    }
+}
+
+fn deliver_export_result(
+    ui: &MainWindow,
+    result: Result<AdifExportReport, ExportFailure>,
+    matching_label: Option<&str>,
+) {
+    match result {
+        Ok(report) => set_status(
+            ui,
+            export_status_message(&report, matching_label),
+            export_status_kind(&report),
+        ),
+        Err(ExportFailure::Cancelled) => set_status(
+            ui,
+            "ADIF export cancelled; no file was written",
+            STATUS_INFO,
+        ),
+        Err(ExportFailure::Failed(message)) => set_status(ui, message, STATUS_ERROR),
+    }
+}
+
+/// Everything the preview delivery needs, formatted on the worker so the
+/// UI thread only copies values into properties.
+struct AdifPreviewOutcome {
+    plan: AdifImportPlan,
+    total: usize,
+    new_qsos: usize,
+    duplicates: usize,
+    invalid: usize,
+    /// Valid records dated implausibly far in the future (finding 9):
+    /// accepted, but the user is warned before importing them.
+    future_qsos: usize,
+    modes: String,
+    bands: String,
+    date_range: String,
+    invalid_details: String,
+    status_message: String,
+    status_kind: i32,
+}
+
+fn preview_outcome(plan: AdifImportPlan, parsed: &ParsedAdif) -> AdifPreviewOutcome {
+    let preview = plan.preview();
+    let future_qsos = count_future_qsos(parsed, preview.latest_utc);
+    let date_range = match (preview.earliest_utc, preview.latest_utc) {
+        (Some(earliest), Some(latest)) => format!(
+            "{}  →  {}",
+            format_utc_datetime(earliest).unwrap_or_else(|_| earliest.to_string()),
+            format_utc_datetime(latest).unwrap_or_else(|_| latest.to_string())
+        ),
+        _ => "No valid dates".to_owned(),
+    };
+    let invalid_details = if preview.invalid_details.is_empty() {
+        "No invalid records".to_owned()
+    } else {
+        preview.invalid_details.join("\n")
+    };
+
+    let mut warnings = parsed.warnings.clone();
+    if future_qsos > 0 {
+        warnings.push(format!(
+            "{future_qsos} QSO(s) are dated in the future; check the file's dates \
+             and clock before importing"
+        ));
+    }
+    let (status_message, status_kind) = if warnings.is_empty() {
+        (
+            "ADIF preview ready; review before importing".to_owned(),
+            STATUS_INFO,
+        )
+    } else {
+        (
+            format!(
+                "ADIF preview ready; review before importing. Warning: {}",
+                warnings.join("; ")
+            ),
+            STATUS_WARNING,
+        )
+    };
+
+    AdifPreviewOutcome {
+        total: preview.total,
+        new_qsos: preview.new_qsos,
+        duplicates: preview.duplicates,
+        invalid: preview.invalid,
+        future_qsos,
+        modes: format_distribution(&preview.modes),
+        bands: format_distribution(&preview.bands),
+        date_range,
+        invalid_details,
+        status_message,
+        status_kind,
+        plan,
+    }
+}
+
+/// Count valid records starting implausibly far in the future. The plan
+/// does not expose its QSOs, so the records are converted again — but
+/// only when the preview's latest date is already in the future, which
+/// keeps the common case free of the second conversion pass.
+fn count_future_qsos(parsed: &ParsedAdif, latest_utc: Option<i64>) -> usize {
+    let Ok(now_utc) = current_utc_timestamp() else {
+        return 0;
+    };
+    match latest_utc {
+        Some(latest) if is_future_datetime(latest, now_utc) => parsed
+            .document
+            .records
+            .iter()
+            .filter_map(|record| record_to_domain(record).ok())
+            .filter(|imported| is_future_datetime(imported.qso.datetime_start_utc, now_utc))
+            .count(),
+        _ => 0,
+    }
 }
 
 /// What an export actually did, for the status line: records written,
@@ -272,9 +581,12 @@ fn write_adif_document(
     })
 }
 
-fn export_status_message(report: &AdifExportReport, matching_only: bool) -> String {
-    let mut message = if matching_only {
-        format!("Exported {} matching QSO(s) to ADIF", report.exported)
+fn export_status_message(report: &AdifExportReport, matching_label: Option<&str>) -> String {
+    let mut message = if let Some(label) = matching_label {
+        format!(
+            "Exported {} QSO(s) to ADIF (current results: {label})",
+            report.exported
+        )
     } else {
         format!("Exported {} QSO(s) to ADIF", report.exported)
     };
@@ -509,12 +821,12 @@ fn publish_without_overwriting(temporary: &Path, destination: &Path) -> Result<(
         }
     }
 }
-pub(crate) fn required_adif_path(input: &str) -> Result<&Path, Box<dyn Error>> {
-    let input = input.trim();
-    if input.is_empty() {
+pub(crate) fn required_adif_path(input: &str) -> Result<PathBuf, Box<dyn Error>> {
+    if input.trim().is_empty() {
         return Err("Enter an ADIF file path".into());
     }
-    let path = Path::new(input);
+    // `~`/relative normalized the same for import and export (finding 35).
+    let path = super::paths::normalize_user_path(input)?;
     match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension)
             if extension.eq_ignore_ascii_case("adi") || extension.eq_ignore_ascii_case("adif") =>
@@ -634,10 +946,44 @@ mod tests {
     }
 
     #[test]
+    fn preview_warns_about_future_qsos_without_rejecting_them() {
+        let directory = temporary_directory("future");
+        fs::create_dir_all(&directory).unwrap();
+        let repository = QsoRepository::open(&directory.join("logbook.sqlite3")).unwrap();
+        // One past QSO, two future ones (well past the 24h tolerance),
+        // one invalid record that must not be counted as future.
+        let parsed = parse_bytes(
+            b"<CALL:6>PY2ABC<QSO_DATE:8>20231114<TIME_ON:6>221320<FREQ:6>14.074<MODE:3>FT8<EOR>\
+              <CALL:6>PU2XYZ<QSO_DATE:8>20990101<TIME_ON:6>120000<FREQ:6>14.074<MODE:3>FT8<EOR>\
+              <CALL:6>PU2ZZZ<QSO_DATE:8>20990102<TIME_ON:6>120000<FREQ:6>14.074<MODE:3>FT8<EOR>\
+              <CALL:6>BROKEN<QSO_DATE:8>20990103<TIME_ON:6>120000<MODE:3>FT8<EOR>",
+        )
+        .unwrap();
+        let plan = repository.prepare_adif_import(&parsed.document).unwrap();
+        let outcome = preview_outcome(plan, &parsed);
+        assert_eq!(outcome.future_qsos, 2);
+        assert_eq!(outcome.new_qsos, 3);
+        assert_eq!(outcome.status_kind, STATUS_WARNING);
+        assert!(
+            outcome
+                .status_message
+                .contains("2 QSO(s) are dated in the future"),
+            "{}",
+            outcome.status_message
+        );
+        drop(repository);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn validates_adif_file_paths() {
         assert!(required_adif_path("/tmp/log.adi").is_ok());
         assert!(required_adif_path("/tmp/log.ADIF").is_ok());
         assert!(required_adif_path("").is_err());
         assert!(required_adif_path("/tmp/log.txt").is_err());
+        // Relative and ~/ paths normalize to absolute (finding 35).
+        assert!(required_adif_path("log.adi").unwrap().is_absolute());
+        assert!(required_adif_path("~/log.adi").unwrap().is_absolute());
+        assert!(required_adif_path("~other/log.adi").is_err());
     }
 }

@@ -191,6 +191,71 @@ fn restrict_directory_permissions(_directory: &Path) -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// Normalize a path typed by the user (ADIF import/export, backup) the
+/// same way everywhere (audit finding 35):
+/// - surrounding whitespace is ignored;
+/// - `~` and `~/...` expand to the home directory;
+/// - `~user/...` is refused with its own message instead of being
+///   treated as a literal relative directory named `~user`;
+/// - a relative path is made absolute against the current directory, so
+///   import, export and backup resolve it identically instead of export
+///   and backup failing later with a misleading "destination directory
+///   does not exist";
+/// - `.` and `..` components are folded lexically (no filesystem access,
+///   symlinks are not resolved).
+///
+/// The input is text from the UI, so it is UTF-8 by construction; paths
+/// picked in a file dialog that are not UTF-8 are rejected in
+/// `file_dialogs` before they can reach a text field.
+pub(crate) fn normalize_user_path(input: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Enter a file path".into());
+    }
+    let expanded = if input == "~" || input.starts_with("~/") {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or("cannot expand ~ because HOME is not set to an absolute path")?;
+        match input.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => home,
+        }
+    } else if input.starts_with('~') {
+        return Err(
+            "paths starting with ~user are not supported; use ~/ or an absolute path".into(),
+        );
+    } else {
+        PathBuf::from(input)
+    };
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        env::current_dir()
+            .map_err(|error| -> Box<dyn Error> {
+                format!("cannot resolve the relative path {input:?}: {error}").into()
+            })?
+            .join(expanded)
+    };
+    Ok(fold_dot_components(&absolute))
+}
+
+fn fold_dot_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Lexical fold only: at the root there is nowhere to go.
+                folded.pop();
+            }
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    folded
+}
+
 fn xdg_home(variable: &str, fallback: &str) -> Result<PathBuf, Box<dyn Error>> {
     if let Some(path) = env::var_os(variable).filter(|path| !path.is_empty()) {
         let path = PathBuf::from(path);
@@ -441,5 +506,64 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o700);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Finding 35: typed paths normalize the same way for import,
+    /// export and backup.
+    #[test]
+    fn normalize_user_path_expands_tilde_and_absolutizes_relative() {
+        let _lock = ENVIRONMENT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let home = std::env::temp_dir().join("dhrl-normalize-home");
+        let _guard = EnvironmentGuard::set(&[("HOME", Some(home.as_os_str()))]);
+
+        assert_eq!(
+            normalize_user_path("~/logs/../log.adi").unwrap(),
+            home.join("log.adi")
+        );
+        assert_eq!(normalize_user_path("~").unwrap(), home);
+        assert_eq!(
+            normalize_user_path("  /tmp/./a/../log.adi  ").unwrap(),
+            PathBuf::from("/tmp/log.adi")
+        );
+        let relative = normalize_user_path("log.adi").unwrap();
+        assert!(relative.is_absolute(), "{relative:?}");
+        assert_eq!(
+            relative,
+            env::current_dir().unwrap().join("log.adi"),
+            "relative resolves against the current directory, identically for every operation"
+        );
+        assert_eq!(
+            normalize_user_path("../log.adi").unwrap(),
+            env::current_dir()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("log.adi")
+        );
+
+        let error = normalize_user_path("~other/log.adi")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("~user"), "{error}");
+        assert!(normalize_user_path("   ").is_err());
+    }
+
+    #[test]
+    fn normalize_user_path_refuses_tilde_without_absolute_home() {
+        let _lock = ENVIRONMENT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _guard = EnvironmentGuard::set(&[("HOME", None)]);
+        let error = normalize_user_path("~/log.adi").unwrap_err().to_string();
+        assert!(error.contains("HOME"), "{error}");
+        // Absolute paths do not need HOME.
+        assert_eq!(
+            normalize_user_path("/tmp/log.adi").unwrap(),
+            PathBuf::from("/tmp/log.adi")
+        );
     }
 }

@@ -440,8 +440,11 @@ export component QsoEditorPage inherits VerticalBox {
         }
     }
 
+    // Shared confirmation banner: possible duplicate, or specialized
+    // details that the chosen mode would discard (audit finding 37).
+    // The text names the exact reason; Review keeps the form intact.
     if root.duplicate-warning-visible : GroupBox {
-        title: "Possible duplicate QSO";
+        title: "Confirm before saving";
         vertical-stretch: 0;
 
         HorizontalBox {

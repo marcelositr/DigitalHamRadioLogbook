@@ -102,6 +102,13 @@ export component LogbookPage inherits VerticalBox {
     callback request-page(int);
     callback search-qso(string);
 
+    // Which filter panel tab is being browsed. Deliberately separate
+    // from `active-filter`, which Rust sets only after a refresh
+    // succeeds and which names the filter actually applied to the
+    // list (the banner below). Browsing a tab must never relabel the
+    // applied filter (audit finding 32).
+    property <int> filter-tab: 0;
+
     in property <bool> search-focus-request;
     changed search-focus-request => { search-input.focus(); }
 
@@ -138,30 +145,24 @@ export component LogbookPage inherits VerticalBox {
             text <=> root.search-text;
             placeholder-text: "Search callsign or mode";
             horizontal-stretch: 1;
-            accepted => {
-                root.active-filter = 0;
-                root.filters-applied = false;
-                root.search-qso(root.search-text);
-            }
+            // Only forward the query: Rust updates the applied-filter
+            // banner (and clears the field for an empty query) after
+            // the refresh succeeds, so a failed search leaves the UI
+            // describing the view still on screen.
+            accepted => { root.search-qso(root.search-text); }
         }
         Button {
             text: "Search";
             primary: true;
-            clicked => {
-                root.active-filter = 0;
-                root.filters-applied = false;
-                root.search-qso(root.search-text);
-            }
+            clicked => { root.search-qso(root.search-text); }
         }
         Button {
             text: "Clear";
             enabled: root.search-text != "";
-            clicked => {
-                root.search-text = "";
-                root.active-filter = 0;
-                root.filters-applied = false;
-                root.search-qso("");
-            }
+            // The field is cleared by Rust only after the unfiltered
+            // refresh succeeds; clearing it here would desync the
+            // field from the still-filtered list on error.
+            clicked => { root.search-qso(""); }
         }
         Button { text: root.filters-expanded ? "Close filters" : "Filters"; clicked => { root.filters-expanded = !root.filters-expanded; } }
     }
@@ -196,23 +197,22 @@ export component LogbookPage inherits VerticalBox {
                 Text { text: "Mode"; vertical-alignment: center; }
                 Button {
                     text: "All";
-                    primary: root.active-filter == 0;
+                    primary: root.filter-tab == 0;
                     clicked => {
-                        root.active-filter = 0;
-                        root.filters-applied = false;
+                        root.filter-tab = 0;
                         root.search-qso(root.search-text);
                     }
                 }
-                Button { text: "DMR"; primary: root.active-filter == 1; clicked => { root.active-filter = 1; } }
-                Button { text: "FT8"; primary: root.active-filter == 2; clicked => { root.active-filter = 2; } }
-                Button { text: "D-STAR"; primary: root.active-filter == 3; clicked => { root.active-filter = 3; } }
-                Button { text: "YSF/C4FM"; primary: root.active-filter == 4; clicked => { root.active-filter = 4; } }
+                Button { text: "DMR"; primary: root.filter-tab == 1; clicked => { root.filter-tab = 1; } }
+                Button { text: "FT8"; primary: root.filter-tab == 2; clicked => { root.filter-tab = 2; } }
+                Button { text: "D-STAR"; primary: root.filter-tab == 3; clicked => { root.filter-tab = 3; } }
+                Button { text: "YSF/C4FM"; primary: root.filter-tab == 4; clicked => { root.filter-tab = 4; } }
                 Rectangle { horizontal-stretch: 1; }
             }
 
-            if root.active-filter == 0 : Text { text: "Select a digital mode to show its advanced filters."; opacity: 0.7; }
+            if root.filter-tab == 0 : Text { text: "Select a digital mode to show its advanced filters."; opacity: 0.7; }
 
-            if root.active-filter == 1 : VerticalBox {
+            if root.filter-tab == 1 : VerticalBox {
                 HorizontalBox {
                     FormField { label: "DMR ID"; text <=> root.dmr-filter-id-text; horizontal-stretch: 1; }
                     FormField { label: "Talkgroup"; text <=> root.dmr-filter-talkgroup-text; horizontal-stretch: 1; }
@@ -230,7 +230,7 @@ export component LogbookPage inherits VerticalBox {
                 }
             }
 
-            if root.active-filter == 2 : VerticalBox {
+            if root.filter-tab == 2 : VerticalBox {
                 spacing: StyleMetrics.layout-spacing / 2;
                 HorizontalBox {
                     FormField { label: "Callsign"; text <=> root.ft8-filter-callsign-text; horizontal-stretch: 2; }
@@ -250,7 +250,7 @@ export component LogbookPage inherits VerticalBox {
                 }
             }
 
-            if root.active-filter == 3 : HorizontalBox {
+            if root.filter-tab == 3 : HorizontalBox {
                 FormField { label: "Reflector"; text <=> root.dstar-filter-reflector-text; horizontal-stretch: 1; }
                 FormField { label: "Module"; text <=> root.dstar-filter-module-text; horizontal-stretch: 1; }
                 FormField { label: "RPT1"; text <=> root.dstar-filter-rpt1-text; horizontal-stretch: 1; }
@@ -264,7 +264,7 @@ export component LogbookPage inherits VerticalBox {
                 }
             }
 
-            if root.active-filter == 4 : HorizontalBox {
+            if root.filter-tab == 4 : HorizontalBox {
                 FormField { label: "Room"; text <=> root.ysf-filter-room-text; horizontal-stretch: 1; }
                 FormField { label: "WIRES-X node"; text <=> root.ysf-filter-node-text; horizontal-stretch: 1; }
                 FormField { label: "DG-ID"; text <=> root.ysf-filter-dg-id-text; horizontal-stretch: 1; }
