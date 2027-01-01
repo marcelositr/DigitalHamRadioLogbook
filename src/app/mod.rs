@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use digital_ham_radio_logbook::adif::{export as export_adif_text, parse as parse_adif};
 use digital_ham_radio_logbook::config::{
     self, expand_url_template, AppConfig, DEFAULT_CALLSIGN_URL, DEFAULT_GRID_URL,
 };

@@ -1,4 +1,6 @@
-use digital_ham_radio_logbook::adif::{parse, AdifDocument};
+use digital_ham_radio_logbook::adif::{
+    export_with_report, parse, parse_bytes, AdifDocument, AdifEncoding,
+};
 
 fn valid(name: &str) -> &'static str {
     match name {
@@ -40,6 +42,8 @@ fn invalid(name: &str) -> &'static str {
         "broken-header" => include_str!("fixtures/adif/invalid/broken-header.adi"),
         "truncated-record" => include_str!("fixtures/adif/invalid/truncated-record.adi"),
         "malformed-type" => include_str!("fixtures/adif/invalid/malformed-type.adi"),
+        "future-version" => include_str!("fixtures/adif/invalid/future-version.adi"),
+        "bad-field-name" => include_str!("fixtures/adif/invalid/bad-field-name.adi"),
         _ => panic!("unknown invalid fixture: {name}"),
     }
 }
@@ -212,6 +216,8 @@ fn rejects_structurally_invalid_documents() {
         "missing-eor",
         "broken-header",
         "truncated-record",
+        "future-version",
+        "bad-field-name",
     ] {
         assert!(
             parse(invalid(name)).is_err(),
@@ -228,4 +234,39 @@ fn rejects_malformed_type_descriptor() {
         parse(invalid("malformed-type")).is_err(),
         "malformed type descriptors should be rejected rather than preserved as opaque types"
     );
+}
+
+#[test]
+fn transcodes_latin1_and_utf16_fixtures_with_warnings() {
+    let latin1 = parse_bytes(b"<CALL:6>PY2ABC<NAME:4>Jo\xe3o<EOR>\n").unwrap();
+    assert_eq!(latin1.encoding, AdifEncoding::Latin1Windows1252);
+    assert_eq!(latin1.document.records[0].get("NAME"), Some("João"));
+    assert!(latin1.warnings.iter().any(|w| w.contains("transcoded")));
+
+    let text = "<CALL:6>PY2ABC<NAME:4>João<EOR>\n";
+    let mut utf16_bytes = vec![0xff, 0xfe];
+    utf16_bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    let utf16 = parse_bytes(&utf16_bytes).unwrap();
+    assert_eq!(utf16.encoding, AdifEncoding::Utf16Le);
+    assert_eq!(utf16.document.records[0].get("NAME"), Some("João"));
+    assert!(utf16.warnings.iter().any(|w| w.contains("transcoded")));
+}
+
+#[test]
+fn export_round_trips_through_parse() {
+    for name in [
+        "mixed",
+        "unicode",
+        "unknown",
+        "duplicates",
+        "optional-types",
+    ] {
+        let document = parsed(name);
+        let outcome = export_with_report(&document);
+        assert_eq!(outcome.exported_records, document.records.len(), "{name}");
+        assert!(outcome.skipped_records.is_empty(), "{name}");
+        assert!(outcome.skipped_fields.is_empty(), "{name}");
+        let reparsed = parse(&outcome.text).unwrap();
+        assert_eq!(reparsed.records, document.records, "{name}");
+    }
 }

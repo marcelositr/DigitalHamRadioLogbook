@@ -2,6 +2,14 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+use super::validation::{
+    is_valid_frequency_hz, normalize_callsign, normalize_notes, optional_bounded_u32,
+    optional_free_text, MAX_METADATA_NAME_CHARS,
+};
+
+/// DMR radio IDs and talkgroups are 24-bit values (audit finding 27).
+pub const MAX_DMR_ID: u32 = 16_777_215;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmrCallType {
     Group,
@@ -97,14 +105,25 @@ impl DmrMetadata {
     pub fn from_input(input: DmrMetadataInput) -> Result<Self, DmrValidationError> {
         let call_type = input.call_type.parse()?;
         let access_type = input.access_type.parse()?;
-        let repeater_callsign = optional_uppercase(input.repeater_callsign);
-        let hotspot = optional_string(input.hotspot);
+        let mut repeater_callsign = optional_callsign(&input.repeater_callsign)?;
+        let mut hotspot = optional_free_text(&input.hotspot, MAX_METADATA_NAME_CHARS)
+            .map_err(|()| DmrValidationError::InvalidHotspot)?;
 
         if access_type == DmrAccessType::Repeater && repeater_callsign.is_none() {
             return Err(DmrValidationError::RepeaterCallsignRequired);
         }
         if access_type == DmrAccessType::Hotspot && hotspot.is_none() {
             return Err(DmrValidationError::HotspotRequired);
+        }
+        // Finding 27: fields incompatible with the access type are cleared
+        // instead of being retained and exported alongside the real one.
+        match access_type {
+            DmrAccessType::Repeater => hotspot = None,
+            DmrAccessType::Hotspot => repeater_callsign = None,
+            DmrAccessType::Simplex => {
+                repeater_callsign = None;
+                hotspot = None;
+            }
         }
 
         Ok(Self {
@@ -132,14 +151,15 @@ impl DmrMetadata {
                 15,
                 DmrValidationError::InvalidColorCode,
             )?,
-            network: optional_string(input.network),
+            network: optional_free_text(&input.network, MAX_METADATA_NAME_CHARS)
+                .map_err(|()| DmrValidationError::InvalidNetwork)?,
             call_type,
             access_type,
             repeater_callsign,
             hotspot,
             rx_frequency_hz: validate_frequency(input.rx_frequency_hz)?,
             tx_frequency_hz: validate_frequency(input.tx_frequency_hz)?,
-            notes: input.notes.trim().to_owned(),
+            notes: normalize_notes(&input.notes).ok_or(DmrValidationError::InvalidNotes)?,
         })
     }
 }
@@ -148,14 +168,16 @@ fn optional_positive_u32(
     value: &str,
     error: DmrValidationError,
 ) -> Result<Option<u32>, DmrValidationError> {
+    optional_bounded_u32(value, 1, MAX_DMR_ID).map_err(|()| error)
+}
+
+fn optional_callsign(value: &str) -> Result<Option<String>, DmrValidationError> {
     if value.trim().is_empty() {
         return Ok(None);
     }
-    let number = value.trim().parse::<u32>().map_err(|_| error)?;
-    if number == 0 {
-        return Err(error);
-    }
-    Ok(Some(number))
+    normalize_callsign(value)
+        .map(Some)
+        .ok_or(DmrValidationError::InvalidRepeaterCallsign)
 }
 
 fn optional_ranged_u8(
@@ -167,6 +189,9 @@ fn optional_ranged_u8(
     if value.trim().is_empty() {
         return Ok(None);
     }
+    if !value.trim().bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(error);
+    }
     let number = value.trim().parse::<u8>().map_err(|_| error)?;
     if !(minimum..=maximum).contains(&number) {
         return Err(error);
@@ -176,18 +201,9 @@ fn optional_ranged_u8(
 
 fn validate_frequency(value: Option<i64>) -> Result<Option<i64>, DmrValidationError> {
     match value {
-        Some(value) if value <= 0 => Err(DmrValidationError::InvalidFrequency),
+        Some(value) if !is_valid_frequency_hz(value) => Err(DmrValidationError::InvalidFrequency),
         _ => Ok(value),
     }
-}
-
-fn optional_string(value: String) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
-}
-
-fn optional_uppercase(value: String) -> Option<String> {
-    optional_string(value).map(|value| value.to_uppercase())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,13 +217,19 @@ pub enum DmrValidationError {
     RepeaterCallsignRequired,
     HotspotRequired,
     InvalidFrequency,
+    InvalidNetwork,
+    InvalidHotspot,
+    InvalidRepeaterCallsign,
+    InvalidNotes,
 }
 
 impl Display for DmrValidationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidDmrId => formatter.write_str("DMR ID must be a positive integer"),
-            Self::InvalidTalkgroup => formatter.write_str("Talkgroup must be a positive integer"),
+            Self::InvalidDmrId => formatter.write_str("DMR ID must be between 1 and 16777215"),
+            Self::InvalidTalkgroup => {
+                formatter.write_str("Talkgroup must be between 1 and 16777215")
+            }
             Self::InvalidTimeslot => formatter.write_str("Timeslot must be 1 or 2"),
             Self::InvalidColorCode => formatter.write_str("Color code must be between 0 and 15"),
             Self::InvalidCallType => formatter.write_str("Call type must be group or private"),
@@ -218,8 +240,20 @@ impl Display for DmrValidationError {
                 formatter.write_str("Repeater callsign is required for repeater access")
             }
             Self::HotspotRequired => formatter.write_str("Hotspot is required for hotspot access"),
-            Self::InvalidFrequency => {
-                formatter.write_str("DMR RX/TX frequency must be greater than zero")
+            Self::InvalidFrequency => formatter.write_str(
+                "DMR RX/TX frequency must be greater than zero and within the ADIF bands",
+            ),
+            Self::InvalidNetwork => {
+                formatter.write_str("DMR network is too long or contains control characters")
+            }
+            Self::InvalidHotspot => {
+                formatter.write_str("DMR hotspot is too long or contains control characters")
+            }
+            Self::InvalidRepeaterCallsign => {
+                formatter.write_str("DMR repeater callsign is invalid")
+            }
+            Self::InvalidNotes => {
+                formatter.write_str("DMR notes are too long or contain control characters")
             }
         }
     }
@@ -304,6 +338,77 @@ mod tests {
         assert_eq!(
             metadata.network.as_deref(),
             Some("Local experimental network")
+        );
+    }
+
+    #[test]
+    fn rejects_ids_above_the_24_bit_ceiling_and_signed_numbers() {
+        for (field, value, expected) in [
+            ("remote", "16777216", DmrValidationError::InvalidDmrId),
+            ("remote", "+7241234", DmrValidationError::InvalidDmrId),
+            (
+                "talkgroup",
+                "4294967295",
+                DmrValidationError::InvalidTalkgroup,
+            ),
+        ] {
+            let mut input = valid_input();
+            match field {
+                "remote" => input.remote_dmr_id = value.into(),
+                _ => input.talkgroup = value.into(),
+            }
+            assert_eq!(DmrMetadata::from_input(input), Err(expected));
+        }
+
+        let mut input = valid_input();
+        input.remote_dmr_id = MAX_DMR_ID.to_string();
+        assert!(DmrMetadata::from_input(input).is_ok());
+    }
+
+    #[test]
+    fn clears_fields_incompatible_with_access_type() {
+        // Simplex retains neither repeater nor hotspot (finding 27).
+        let mut simplex = valid_input();
+        simplex.access_type = "simplex".into();
+        simplex.hotspot = "home hotspot".into();
+        let metadata = DmrMetadata::from_input(simplex).unwrap();
+        assert_eq!(metadata.repeater_callsign, None);
+        assert_eq!(metadata.hotspot, None);
+
+        // Repeater drops a stale hotspot; hotspot drops a stale repeater.
+        let mut repeater = valid_input();
+        repeater.hotspot = "stale".into();
+        assert_eq!(DmrMetadata::from_input(repeater).unwrap().hotspot, None);
+
+        let mut hotspot = valid_input();
+        hotspot.access_type = "hotspot".into();
+        hotspot.hotspot = "home".into();
+        let metadata = DmrMetadata::from_input(hotspot).unwrap();
+        assert_eq!(metadata.repeater_callsign, None);
+        assert_eq!(metadata.hotspot.as_deref(), Some("home"));
+    }
+
+    #[test]
+    fn rejects_control_and_overlong_text() {
+        let mut network = valid_input();
+        network.network = "Brand\u{7}Meister".into();
+        assert_eq!(
+            DmrMetadata::from_input(network),
+            Err(DmrValidationError::InvalidNetwork)
+        );
+
+        let mut repeater = valid_input();
+        repeater.repeater_callsign = "<EOR>".into();
+        assert_eq!(
+            DmrMetadata::from_input(repeater),
+            Err(DmrValidationError::InvalidRepeaterCallsign)
+        );
+
+        let mut notes = valid_input();
+        notes.notes = "a".repeat(10_001);
+        assert_eq!(
+            DmrMetadata::from_input(notes),
+            Err(DmrValidationError::InvalidNotes)
         );
     }
 }

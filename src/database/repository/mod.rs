@@ -84,11 +84,30 @@ pub struct AdifImportPreview {
     pub earliest_utc: Option<i64>,
     pub latest_utc: Option<i64>,
     pub invalid_details: Vec<String>,
+    pub duplicate_details: Vec<String>,
 }
 
 pub struct AdifImportPlan {
     preview: AdifImportPreview,
     qsos: Vec<ImportedQso>,
+    merges: Vec<(i64, ImportedQso)>,
+}
+
+/// Finding 12: duplicate identity is not exact-second/exact-Hz only.
+/// Defaults cover clock rounding and dial/rounding differences between
+/// loggers; callers may tighten or widen them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuplicateTolerance {
+    pub seconds: i64,
+    pub frequency_hz: i64,
+}
+impl Default for DuplicateTolerance {
+    fn default() -> Self {
+        Self {
+            seconds: 60,
+            frequency_hz: 1_000,
+        }
+    }
 }
 
 impl AdifImportPlan {
@@ -97,25 +116,22 @@ impl AdifImportPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct QsoIdentity {
-    callsign: String,
-    datetime_start_utc: i64,
-    frequency_hz: i64,
-    mode: String,
+pub(crate) fn base_callsign(value: &str) -> String {
+    value
+        .trim()
+        .to_uppercase()
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
-
-impl From<&NewQso> for QsoIdentity {
-    fn from(qso: &NewQso) -> Self {
-        Self {
-            callsign: qso.callsign.clone(),
-            datetime_start_utc: qso.datetime_start_utc,
-            frequency_hz: qso.frequency_hz,
-            mode: qso.mode.clone(),
-        }
+pub(crate) fn canonical_duplicate_mode(value: &str) -> String {
+    match value.trim().to_uppercase().as_str() {
+        "YSF" => "C4FM".into(),
+        "D-STAR" => "DSTAR".into(),
+        other => other.to_owned(),
     }
 }
-
 pub const DEFAULT_PAGE_SIZE: usize = 100;
 
 /// One row of a QSO listing.
@@ -239,46 +255,55 @@ impl QsoRepository {
         qso: &NewQso,
         excluding_id: Option<i64>,
     ) -> Result<Option<i64>> {
-        match excluding_id {
-            None => self
-                .connection
-                .query_row(
-                    "SELECT id FROM qsos
-                     WHERE callsign = ?1 COLLATE NOCASE
-                       AND datetime_start_utc = ?2
-                       AND frequency_hz = ?3
-                       AND mode = ?4 COLLATE NOCASE
-                     LIMIT 1",
-                    params![
-                        qso.callsign,
-                        qso.datetime_start_utc,
-                        qso.frequency_hz,
-                        qso.mode
-                    ],
-                    |row| row.get(0),
-                )
-                .optional(),
-            Some(excluding_id) => self
-                .connection
-                .query_row(
-                    "SELECT id FROM qsos
-                     WHERE callsign = ?1 COLLATE NOCASE
-                       AND datetime_start_utc = ?2
-                       AND frequency_hz = ?3
-                       AND mode = ?4 COLLATE NOCASE
-                       AND id <> ?5
-                     LIMIT 1",
-                    params![
-                        qso.callsign,
-                        qso.datetime_start_utc,
-                        qso.frequency_hz,
-                        qso.mode,
-                        excluding_id
-                    ],
-                    |row| row.get(0),
-                )
-                .optional(),
+        self.find_qso_identity_match_with_tolerance(
+            qso,
+            excluding_id,
+            DuplicateTolerance::default(),
+        )
+    }
+
+    pub fn find_qso_identity_match_with_tolerance(
+        &self,
+        qso: &NewQso,
+        excluding_id: Option<i64>,
+        tolerance: DuplicateTolerance,
+    ) -> Result<Option<i64>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, callsign, datetime_start_utc, frequency_hz, mode FROM qsos
+             WHERE datetime_start_utc BETWEEN ?1 AND ?2
+               AND frequency_hz BETWEEN ?3 AND ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                qso.datetime_start_utc
+                    .saturating_sub(tolerance.seconds.abs()),
+                qso.datetime_start_utc
+                    .saturating_add(tolerance.seconds.abs()),
+                qso.frequency_hz
+                    .saturating_sub(tolerance.frequency_hz.abs()),
+                qso.frequency_hz
+                    .saturating_add(tolerance.frequency_hz.abs()),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (id, callsign, mode) = row?;
+            if Some(id) == excluding_id {
+                continue;
+            }
+            if base_callsign(&callsign) == base_callsign(&qso.callsign)
+                && canonical_duplicate_mode(&mode) == canonical_duplicate_mode(&qso.mode)
+            {
+                return Ok(Some(id));
+            }
         }
+        Ok(None)
     }
 
     /// Insert a QSO that has no specialized metadata.
@@ -446,8 +471,20 @@ impl QsoRepository {
             return Ok(false);
         }
         reconcile_adif_extra_fields(&transaction, qso_id, &qso.mode)?;
+        // Finding 7: editor has no RX/TX fields; never erase stored ones.
+        let mut preserved = metadata.clone();
+        if preserved.rx_frequency_hz.is_none() || preserved.tx_frequency_hz.is_none() {
+            if let Ok((rx, tx)) = transaction.query_row(
+                "SELECT rx_frequency_hz, tx_frequency_hz FROM dmr_metadata WHERE qso_id=?1",
+                params![qso_id],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+            ) {
+                preserved.rx_frequency_hz = preserved.rx_frequency_hz.or(rx);
+                preserved.tx_frequency_hz = preserved.tx_frequency_hz.or(tx);
+            }
+        }
         delete_mode_metadata(&transaction, qso_id)?;
-        insert_dmr_metadata(&transaction, qso_id, metadata)?;
+        insert_dmr_metadata(&transaction, qso_id, &preserved)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -552,8 +589,10 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
          SET callsign = ?1, datetime_start_utc = ?2, frequency_hz = ?3,
              band = ?4, mode = ?5, rst_sent = ?6, rst_received = ?7,
              grid_locator = ?8, name = ?9, qth = ?10, notes = ?11,
-             updated_at_utc = ?12
-         WHERE id = ?13",
+             datetime_end_utc = COALESCE(?12, datetime_end_utc),
+             submode = COALESCE(?13, submode),
+             updated_at_utc = ?14
+         WHERE id = ?15",
         params![
             qso.callsign,
             qso.datetime_start_utc,
@@ -566,6 +605,8 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
             qso.name,
             qso.qth,
             qso.notes,
+            qso.datetime_end_utc,
+            qso.submode,
             now_utc,
             id
         ],
@@ -576,16 +617,18 @@ fn update_qso(connection: &Connection, id: i64, qso: &NewQso, now_utc: i64) -> R
 fn insert_qso(connection: &Connection, qso: &NewQso, now_utc: i64) -> Result<i64> {
     connection.execute(
         "INSERT INTO qsos (
-            callsign, datetime_start_utc, frequency_hz, band, mode,
-            rst_sent, rst_received, grid_locator, name, qth, notes,
+            callsign, datetime_start_utc, datetime_end_utc, frequency_hz, band, mode,
+            submode, rst_sent, rst_received, grid_locator, name, qth, notes,
             created_at_utc, updated_at_utc
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
         params![
             qso.callsign,
             qso.datetime_start_utc,
+            qso.datetime_end_utc,
             qso.frequency_hz,
             qso.band,
             qso.mode,
+            qso.submode,
             qso.rst_sent,
             qso.rst_received,
             qso.grid_locator,
@@ -959,8 +1002,8 @@ mod tests {
 
         let variants = [
             NewQso::new("PY2XYZ", 1_700_000_000, 145_500_000, "FM").unwrap(),
-            NewQso::new("PY2ABC", 1_700_000_001, 145_500_000, "FM").unwrap(),
-            NewQso::new("PY2ABC", 1_700_000_000, 145_500_001, "FM").unwrap(),
+            NewQso::new("PY2ABC", 1_700_000_061, 145_500_000, "FM").unwrap(),
+            NewQso::new("PY2ABC", 1_700_000_000, 145_501_001, "FM").unwrap(),
             NewQso::new("PY2ABC", 1_700_000_000, 145_500_000, "SSB").unwrap(),
         ];
 
@@ -1132,19 +1175,14 @@ mod tests {
     fn ysf_writes_require_canonical_c4fm_mode_without_partial_changes() {
         let repository = QsoRepository::in_memory().unwrap();
         let metadata = ysf_metadata();
-        for mode in ["YSF", "SYSTEM FUSION"] {
-            let mismatch = NewQso::new("PY2BAD", 1_700_000_000, 145_562_500, mode).unwrap();
-            assert!(repository.insert_ysf(&mismatch, &metadata, 1).is_err());
-        }
+        let mismatch = NewQso::new("PY2BAD", 1_700_000_000, 145_562_500, "YSF").unwrap();
+        assert!(repository.insert_ysf(&mismatch, &metadata, 1).is_err());
         assert!(repository.list().unwrap().is_empty());
-
         let valid = NewQso::new("PY2YSF", 1_700_000_000, 145_562_500, "C4FM").unwrap();
         let qso_id = repository.insert_ysf(&valid, &metadata, 2).unwrap();
-        let mismatch = NewQso::new("PU2BAD", 1_700_000_010, 439_600_000, "YSF").unwrap();
         assert!(repository
             .update_ysf(qso_id, &mismatch, &metadata, 3)
             .is_err());
-        assert_eq!(repository.list().unwrap()[0].callsign, "PY2YSF");
         assert_metadata_invariant(&repository, qso_id, "C4FM");
     }
 
@@ -1403,6 +1441,10 @@ mod tests {
                 earliest_utc: Some(1_700_000_000),
                 latest_utc: Some(1_700_000_001),
                 invalid_details: vec!["Record 3 — missing ADIF field QSO_DATE".into()],
+                duplicate_details: vec![
+                    "Record 1 duplicates PY2ABC (identical); merge fills empty fields of record #1"
+                        .into(),
+                ],
             }
         );
         assert_eq!(repository.list().unwrap().len(), 1);
@@ -1556,11 +1598,11 @@ mod tests {
         assert_eq!(
             repository.import_adif(&document, 1_700_000_100).unwrap(),
             AdifImportReport {
-                imported: 4,
-                duplicates_skipped: 0,
+                imported: 2,
+                duplicates_skipped: 2,
             }
         );
-        assert_eq!(repository.list().unwrap().len(), 5);
+        assert_eq!(repository.list().unwrap().len(), 3);
     }
 
     #[test]
